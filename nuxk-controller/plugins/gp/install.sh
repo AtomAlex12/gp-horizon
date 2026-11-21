@@ -20,6 +20,88 @@ say() { printf '== %s\n' "$*"; }
 get() { curl -fsSL --retry 3 --retry-delay 2 -o "$1" "$2"; }
 
 say "GP $V"
+state=state
+state_mode=fresh
+case "$V" in
+    v0.5.0-alpha.4|8748e6c39248ddda5ee8ce7f32d3b5049f2432b8)
+        state=state-api2
+        state_mode=copy
+        ;;
+    v0.5.0-alpha.5|0f05cf164d6ab9bcb25b330ccb56ae9988732f2f)
+        state=state-api2
+        # Supervisor.install stages in <plugin>/versions/.<version>.* before
+        # stopping Core. The beta.3 recipe environment has no PLUGIN_DATA.
+        state_mode=$(python3 - "${D%/versions/*}" <<'PY'
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+plugin = Path(sys.argv[1]).resolve()
+data = plugin / "data"
+relative_db = Path("strategy-finder/state.sqlite3")
+canonical = data / "state-api2" / relative_db
+legacy = data / "state" / relative_db
+api2_schemas = {"12", "13"}
+
+
+def schema(path):
+    if not path.exists() and not path.is_symlink():
+        return None
+    if not path.is_file():
+        raise ValueError(f"{path.relative_to(data)}: ожидался файл SQLite")
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            row = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    except sqlite3.Error as error:
+        raise ValueError(f"{path.relative_to(data)}: не удалось прочитать схему SQLite ({error})") from error
+    return str(row[0]) if row and row[0] is not None else "не указана"
+
+
+def select_state():
+    canonical_schema = schema(canonical)
+    if canonical_schema is not None:
+        if canonical_schema not in api2_schemas:
+            raise ValueError(f"{canonical.relative_to(data)}: неподдерживаемая схема {canonical_schema}")
+        if legacy.exists() and canonical.samefile(legacy):
+            return "reuse"
+        legacy_schema = schema(legacy)
+        if legacy_schema in api2_schemas:
+            raise ValueError(f"две независимые базы API 2: {canonical.relative_to(data)} и {legacy.relative_to(data)}")
+        if legacy_schema not in {None, "11"}:
+            raise ValueError(f"{legacy.relative_to(data)}: неподдерживаемая схема {legacy_schema}")
+        return "reuse"
+
+    try:
+        previous = json.loads((plugin / "state.json").read_text(encoding="utf-8"))["version"]
+    except FileNotFoundError:
+        previous = ""
+    legacy_schema = schema(legacy)
+    api2_refs = {
+        "v0.5.0-alpha.4", "8748e6c39248ddda5ee8ce7f32d3b5049f2432b8",
+        "v0.5.0-alpha.5", "0f05cf164d6ab9bcb25b330ccb56ae9988732f2f",
+    }
+    if previous in api2_refs or (data / "state-api2").exists() or legacy_schema in api2_schemas:
+        raise ValueError(f"отсутствует ожидаемая база {canonical.relative_to(data)}")
+    if legacy_schema == "11":
+        return "legacy"
+    if legacy_schema is not None:
+        raise ValueError(f"{legacy.relative_to(data)}: неподдерживаемая схема {legacy_schema}")
+    if previous or (data / "state").exists():
+        raise ValueError(f"отсутствует база прежней установки {legacy.relative_to(data)}")
+    return "fresh"
+
+
+try:
+    print(select_state())
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit(f"GP: проверка базы перед установкой: {error}")
+PY
+        )
+        ;;
+esac
+
 ref="refs/tags/$V"
 if [ ${#V} -eq 40 ] && ! printf %s "$V" | grep -q '[^0-9a-f]'; then
     ref="$V" # a commit: a test build, not a release
@@ -63,11 +145,6 @@ if [ "$V" = v0.5.0-alpha.4 ] || [ "$V" = 8748e6c39248ddda5ee8ce7f32d3b5049f2432b
     grep -Fq 'mktemp -d "${TMPDIR:-/tmp}/gp-api2-stock.XXXXXX"' gp-root-helper
 fi
 
-state=state
-if [ "$V" = v0.5.0-alpha.4 ] || [ "$V" = 8748e6c39248ddda5ee8ce7f32d3b5049f2432b8 ]; then
-    state=state-api2
-fi
-
 say "bin/run"
 mkdir -p bin
 cat >bin/run <<EOF
@@ -77,10 +154,18 @@ cat >bin/run <<EOF
 set -eu
 D="\$PLUGIN_DIR"
 state="\$PLUGIN_DATA/$state"
+if [ "$state_mode" = reuse ] && [ ! -f "\$state/strategy-finder/state.sqlite3" ]; then
+    echo "GP: отсутствует ожидаемая база \$state/strategy-finder/state.sqlite3" >&2
+    exit 1
+fi
 if [ "$state" = state-api2 ] && [ ! -d "\$state" ]; then
+    if [ "$state_mode" = legacy ] && [ ! -f "\$PLUGIN_DATA/state/strategy-finder/state.sqlite3" ]; then
+        echo "GP: отсутствует база прежней установки \$PLUGIN_DATA/state/strategy-finder/state.sqlite3" >&2
+        exit 1
+    fi
     staging=\$(mktemp -d "\$PLUGIN_DATA/.state-api2.XXXXXX")
     trap 'rm -rf "\$staging"' 0
-    if [ -d "\$PLUGIN_DATA/state" ]; then
+    if [ "$state_mode" != fresh ] && [ -d "\$PLUGIN_DATA/state" ]; then
         cp -a "\$PLUGIN_DATA/state/." "\$staging/"
     fi
     mv "\$staging" "\$state"
