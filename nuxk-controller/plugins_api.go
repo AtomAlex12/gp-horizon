@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,9 @@ type Release struct {
 	Prerelease bool   `json:"prerelease"`
 	Published  string `json:"published_at,omitempty"`
 	URL        string `json:"url,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Channel    string `json:"channel,omitempty"`
+	ReleaseID  int64  `json:"release_id,omitempty"`
 }
 
 func NewPluginHost(socket string) *PluginHost {
@@ -117,8 +121,13 @@ func (h *PluginHost) Releases(ctx context.Context, p PluginInfo) ([]Release, err
 	if !ok {
 		return nil, errors.New("у плагина нет источника версий")
 	}
+	gp := p.Name == "gp"
+	cacheKey := repo
+	if gp {
+		cacheKey = "gp:" + repo
+	}
 	h.mu.Lock()
-	c, hit := h.releases[repo]
+	c, hit := h.releases[cacheKey]
 	h.mu.Unlock()
 	if hit && time.Since(c.at) < 30*time.Minute {
 		if c.err != "" {
@@ -126,20 +135,20 @@ func (h *PluginHost) Releases(ctx context.Context, p PluginInfo) ([]Release, err
 		}
 		return c.list, nil
 	}
-	list, err := h.fetchReleases(ctx, repo)
+	list, err := h.fetchReleases(ctx, repo, gp)
 	c = releasesCache{at: time.Now(), list: list}
 	if err != nil {
 		c.err = err.Error()
 	}
 	h.mu.Lock()
-	h.releases[repo] = c
+	h.releases[cacheKey] = c
 	h.mu.Unlock()
 	return list, err
 }
 
 var githubAPI = "https://api.github.com"
 
-func (h *PluginHost) fetchReleases(ctx context.Context, repo string) ([]Release, error) {
+func (h *PluginHost) fetchReleases(ctx context.Context, repo string, gp bool) ([]Release, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, githubAPI+"/repos/"+repo+"/releases?per_page=20", nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := h.HTTP.Do(req)
@@ -154,9 +163,11 @@ func (h *PluginHost) fetchReleases(ctx context.Context, repo string) ([]Release,
 		Tag        string `json:"tag_name"`
 		Name       string `json:"name"`
 		Draft      bool   `json:"draft"`
-		Prerelease bool   `json:"prerelease"`
+		Prerelease *bool  `json:"prerelease"`
 		Published  string `json:"published_at"`
 		URL        string `json:"html_url"`
+		Body       string `json:"body"`
+		ID         int64  `json:"id"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&raw); err != nil {
 		return nil, err
@@ -166,9 +177,54 @@ func (h *PluginHost) fetchReleases(ctx context.Context, repo string) ([]Release,
 		if r.Draft || !versionRe.MatchString(r.Tag) {
 			continue
 		}
-		out = append(out, Release{Tag: r.Tag, Name: r.Name, Prerelease: r.Prerelease, Published: r.Published, URL: r.URL})
+		release := Release{Tag: r.Tag, Name: r.Name, Prerelease: r.Prerelease != nil && *r.Prerelease, Published: r.Published, URL: r.URL}
+		if gp {
+			if r.Prerelease == nil {
+				continue
+			}
+			release.Version, release.Channel = gpReleaseStage(r.Tag, r.Body, *r.Prerelease)
+			if release.Channel == "" {
+				continue
+			}
+			release.ReleaseID = r.ID
+		}
+		out = append(out, release)
 	}
 	return out, nil
+}
+
+var (
+	gpReleaseTag = regexp.MustCompile(`^v([0-9]+\.[0-9]+\.[0-9]+(?:(?:a|b|rc)[0-9]+)?(?:\.post[0-9]+)?)(?:-alpha\.[0-9]+)?$`)
+	gpStageMark  = regexp.MustCompile(`<!--\s*gp-release-stage:\s*([a-z]+)\s*-->`)
+)
+
+// gpReleaseStage follows the Core catalog's stage rules. The Git ref is kept
+// separately because historical stable releases can have an alpha-named ref.
+func gpReleaseStage(tag, notes string, prerelease bool) (version, channel string) {
+	match := gpReleaseTag.FindStringSubmatch(tag)
+	if match == nil {
+		return "", ""
+	}
+	marks := gpStageMark.FindAllStringSubmatch(notes, -1)
+	switch {
+	case len(marks) == 1 && strings.Count(notes, "gp-release-stage") == 1:
+		channel = marks[0][1]
+	case strings.Contains(notes, "gp-release-stage"):
+		return "", ""
+	case !prerelease:
+		channel = "stable"
+	case tag == "v0.5.0":
+		channel = "alpha"
+	default:
+		channel = "prerelease"
+	}
+	switch channel {
+	case "stable", "alpha", "prerelease":
+		if prerelease == (channel != "stable") {
+			return match[1], channel
+		}
+	}
+	return "", ""
 }
 
 // --- HTTP: /ctl/v1/plugins ---------------------------------------------------

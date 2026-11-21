@@ -4,6 +4,7 @@
   import { node } from '../status.svelte';
   import { plugins, PHASE_LABEL, type PluginInfo, type PluginOp, type PluginsState, type Release } from '../gp';
   import { ago } from '../ui';
+  import GPUpdateCard from '../GPUpdateCard.svelte';
 
   let st = $state<PluginsState | null>(null);
   let err = $state('');
@@ -36,6 +37,7 @@
       if (op === 'install') logOpen[p.name] = 'install';
       await load();
     } catch (e) {
+      if (p.name === 'gp' && op === 'install') throw e;
       err = e instanceof Error ? e.message : String(e);
     } finally {
       busy = '';
@@ -146,12 +148,12 @@
       </dl>
 
       <div class="row actions">
-        {#if p.phase === 'absent'}
+        {#if p.phase === 'absent' && p.name !== 'gp'}
           <button onclick={() => act(p, 'install', pick[p.name] || p.default_version)} disabled={!!busy}>
             Установить {pick[p.name] || p.default_version}
           </button>
-        {:else if p.phase !== 'installing'}
-          {#if l && p.version && newer(l.tag, p.version)}
+        {:else if p.phase !== 'installing' && p.phase !== 'absent'}
+          {#if p.name !== 'gp' && l && p.version && newer(l.tag, p.version)}
             <button onclick={() => act(p, 'install', l.tag)} disabled={!!busy}>Обновить до {l.tag}</button>
           {/if}
           {#if p.enabled}
@@ -164,14 +166,14 @@
             <button class="ghost" onclick={() => act(p, 'rollback')} disabled={!!busy}>Вернуть {p.previous}</button>
           {/if}
         {/if}
-        {#if p.releases}
+        {#if p.name !== 'gp' && p.releases}
           <button class="ghost" onclick={() => checkReleases(p)}>Версии</button>
         {/if}
       </div>
 
-      {#if typeof releases[p.name] === 'string'}
+      {#if p.name !== 'gp' && typeof releases[p.name] === 'string'}
         <p class="err-text">{releases[p.name]}</p>
-      {:else if Array.isArray(releases[p.name])}
+      {:else if p.name !== 'gp' && Array.isArray(releases[p.name])}
         {@const list = releases[p.name] as Release[]}
         <div class="row">
           <select bind:value={pick[p.name]} aria-label="Версия">
@@ -190,6 +192,9 @@
       </div>
       {#if logOpen[p.name]}<pre class="log">{logText[p.name] ?? '…'}</pre>{/if}
     </section>
+    {#if p.name === 'gp'}
+      <GPUpdateCard plugin={p} locked={!!busy} install={(tag) => act(p, 'install', tag)} />
+    {/if}
   {:else}
     <section class="card empty"><p>В этой сборке контроллера нет рецептов плагинов.</p></section>
   {/each}

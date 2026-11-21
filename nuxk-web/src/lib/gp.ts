@@ -40,6 +40,9 @@ export interface Release {
   prerelease: boolean;
   published_at?: string;
   url?: string;
+  version?: string;
+  channel?: 'stable' | 'alpha' | 'prerelease';
+  release_id?: number;
 }
 
 export type PluginOp = 'install' | 'enable' | 'disable' | 'restart' | 'rollback';

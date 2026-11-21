@@ -3,6 +3,7 @@
   import { status, node, setup, pollNow } from '../status.svelte';
   import { ENGINE_LABEL, ago, fmtDur, planeOf, roleLabel } from '../ui';
   import UpdateCard from '../UpdateCard.svelte';
+  import GPUpdateCard from '../GPUpdateCard.svelte';
   import ComponentsCard from '../ComponentsCard.svelte';
 
   let { go }: { go: (tab: string) => void } = $props();
@@ -28,6 +29,8 @@
 </script>
 
 <UpdateCard />
+
+{#if !__LITE__ && node.via === 'controller'}<GPUpdateCard />{/if}
 
 <ComponentsCard {go} />
 
