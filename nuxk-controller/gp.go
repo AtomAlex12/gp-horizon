@@ -73,9 +73,14 @@ var errGPAPIVersion = errors.New("установленный Core не подд�
 var errGPAuth = errors.New("GP не принял пароль контроллера — сбросьте данные плагина GP (переустановка) или задайте пароль заново")
 
 func (g *GPClient) authRequest(ctx context.Context, method, path, token string, body any, out any) (int, error) {
-	b, _ := json.Marshal(body)
+	var b []byte
+	if body != nil {
+		b, _ = json.Marshal(body)
+	}
 	req, _ := http.NewRequestWithContext(ctx, method, g.Base+path, bytes.NewReader(b))
-	req.Header.Set("Content-Type", "application/json")
+	if len(b) != 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -84,7 +89,10 @@ func (g *GPClient) authRequest(ctx context.Context, method, path, token string, 
 		return 0, err
 	}
 	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, err
+	}
 	if resp.StatusCode == http.StatusOK && out != nil {
 		if err := json.Unmarshal(raw, out); err != nil {
 			return resp.StatusCode, err
@@ -120,7 +128,8 @@ func (g *GPClient) Token(ctx context.Context) (string, error) {
 	if g.token != "" && time.Until(g.expires) > 5*time.Minute {
 		return g.token, nil
 	}
-	if pw := g.Store.PluginSecret("gp"); pw != "" {
+	pw := g.Store.PluginSecret("gp")
+	if pw != "" {
 		b, code, err := g.login(ctx, pw)
 		if err != nil {
 			return "", fmt.Errorf("GP не отвечает: %w", err)
@@ -146,6 +155,9 @@ func (g *GPClient) Token(ctx context.Context) (string, error) {
 			return g.keep(b), nil
 		}
 	}
+	if g.v2 && pw != "" {
+		return "", errGPAuth
+	}
 	// a fresh GP (or its data was reset): take over from the factory password
 	b, code, err := g.login(ctx, "admin")
 	if err != nil {
@@ -156,7 +168,7 @@ func (g *GPClient) Token(ctx context.Context) (string, error) {
 	}
 	// the new password is kept before GP is asked to take it: whatever
 	// happens after, the controller knows it
-	pw := next
+	pw = next
 	if pw == "" {
 		pw = randomPassword()
 		if err := g.Store.SetPluginNext("gp", pw); err != nil {
@@ -290,8 +302,39 @@ func (g *GPClient) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		limit, ctype = gpUploadMax, expectedType
 	}
+	var body []byte
+	if r.Body != nil {
+		b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+		if err != nil || int64(len(b)) > limit {
+			writeErr(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("запрос больше %d МБ", limit>>20))
+			return
+		}
+		body = b
+	}
+	ctx := r.Context()
+	mutating := false
+	if gpNeedsLease(g.v2, r.Method, path) {
+		lease, err := g.Host.gpLease()
+		if err != nil {
+			if errors.Is(err, errGPBusy) {
+				writeErr(w, http.StatusConflict, "gp_busy", err.Error())
+			} else {
+				writeErr(w, http.StatusServiceUnavailable, "gp_not_running", err.Error())
+			}
+			return
+		}
+		defer lease.Close()
+		mutating = r.Method != http.MethodGet
+		if mutating {
+			// GP may finish the mutation after the browser disconnects.
+			// Retain the lease while Core processes the upstream request.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+			defer cancel()
+		}
+	}
 	p, ok := g.Host.Get("gp")
-	if !ok || p.Phase != "running" {
+	if !ok || (p.Phase != "running" && !p.RuntimeRunning) {
 		writeErr(w, http.StatusServiceUnavailable, "gp_not_running", "плагин GP не запущен — установите или включите его в «Плагинах»")
 		return
 	}
@@ -305,17 +348,8 @@ func (g *GPClient) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	base := g.Base
 	g.mu.Unlock()
-	var body []byte
-	if r.Body != nil {
-		b, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
-		if err != nil || int64(len(b)) > limit {
-			writeErr(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("запрос больше %d МБ", limit>>20))
-			return
-		}
-		body = b
-	}
 	for attempt := 0; attempt < 2; attempt++ {
-		tok, err := g.Token(r.Context())
+		tok, err := g.Token(ctx)
 		if err != nil {
 			if errors.Is(err, errGPAPIVersion) {
 				writeErr(w, http.StatusNotFound, "gp_api_version", err.Error())
@@ -328,15 +362,28 @@ func (g *GPClient) handle(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
 			u += "?" + r.URL.RawQuery
 		}
-		req, _ := http.NewRequestWithContext(r.Context(), r.Method, u, bytes.NewReader(body))
+		req, _ := http.NewRequestWithContext(ctx, r.Method, u, bytes.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+tok)
 		if len(body) > 0 {
 			req.Header.Set("Content-Type", ctype)
+		}
+		if g.v2 && r.Method == http.MethodPost && (path == "backup/restore" || path == "backup/restore-file") {
+			if key := r.Header.Get("Idempotency-Key"); key != "" {
+				req.Header.Set("Idempotency-Key", key)
+			}
 		}
 		hc := g.HTTP
 		stream := path == "events" || (g.v2 && path == "search/events")
 		if (gpStreams[path] || stream || (g.v2 && (strings.HasSuffix(path, "/archive") || path == "backup/file" || path == "backup/restore-file"))) && g.Stream != nil {
 			hc = g.Stream
+		}
+		if mutating {
+			// The outer context bounds the entire mutation. A header deadline
+			// could drop the lease while a valid restore is still running.
+			client := *g.HTTP
+			client.Timeout = 0
+			hc = &client
+			req.GetBody = nil // an uncertain outcome is retried explicitly by the caller
 		}
 		resp, err := hc.Do(req)
 		if err != nil {
@@ -377,6 +424,14 @@ func (g *GPClient) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+}
+
+func gpNeedsLease(v2 bool, method, path string) bool {
+	if method == http.MethodGet {
+		return v2 && (path == "backup/file" ||
+			(strings.HasSuffix(path, "/archive") && (strings.HasPrefix(path, "data/strategies/") || strings.HasPrefix(path, "data/bundles/"))))
+	}
+	return path != "search/stop" && path != "strategy-discovery/stop-current-run"
 }
 
 // copyFlushing passes an event stream on as it comes.

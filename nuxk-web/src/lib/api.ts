@@ -136,6 +136,12 @@ function headers(json: boolean): Record<string, string> {
   };
 }
 
+export function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const merged = new Headers(headers(false));
+  new Headers(init.headers).forEach((value, key) => merged.set(key, value));
+  return fetch(`${BASE}${path}`, { ...init, headers: merged });
+}
+
 export async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     method,

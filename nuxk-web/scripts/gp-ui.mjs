@@ -9,9 +9,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const NAME = 'gp-plane-gp-ui-0.1.0-s2a.1.tgz';
-const SRC = `https://raw.githubusercontent.com/balbomush/GP-plane-web/36525eddcba1114821cb0d3093651e58befa88f9/frontend/vendor/${NAME}`;
-const SUM = 'a1ed233f5ae2fd9830c2158737ad080f1deacfb84090d0efe88ce365b3289498';
+const NAME = 'gp-plane-gp-ui-0.2.0-ui2.11.tgz';
+const SRC = `https://github.com/balbomush/GP-plane-web/releases/download/v0.1.1/${NAME}`;
+const SUM = '66af16a8b4350cdc469a4f496513507e4259505a655c92f0634c8cbfd9d6f12d';
 
 const dir = join(dirname(fileURLToPath(import.meta.url)), '..', 'vendor');
 const file = join(dir, NAME);

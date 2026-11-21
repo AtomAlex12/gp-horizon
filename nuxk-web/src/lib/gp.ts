@@ -22,10 +22,12 @@ export interface PluginInfo {
   version?: string;
   previous?: string;
   phase: PluginPhase;
+  runtime_running?: boolean;
   since?: number;
   restarts: number;
   last_error?: string;
   notice?: string;
+  rollback_blocked?: string;
 }
 
 export interface PluginsState {

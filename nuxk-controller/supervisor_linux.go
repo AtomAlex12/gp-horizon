@@ -55,17 +55,20 @@ type Supervisor struct {
 }
 
 type pluginProc struct {
-	m          *Manifest
-	st         PluginState
-	phase      string
-	since      time.Time
-	restarts   int
-	lastErr    string
-	notice     string
-	upVersion  string        // the version that last answered its health check
-	installing bool          // from the request until the new version is verified
-	stop       chan struct{} // closed to stop the run loop
-	done       chan struct{} // closed when the run loop has exited
+	m               *Manifest
+	st              PluginState
+	phase           string
+	since           time.Time
+	restarts        int
+	lastErr         string
+	notice          string
+	upVersion       string     // the version that last answered its health check
+	installing      bool       // from the request until the new version is verified
+	gpLifecycle     sync.Mutex // one GP lifecycle operation, including staging
+	gpSwitch        sync.Mutex // excludes proxy writes while checking/switching
+	rollbackBlocked string
+	stop            chan struct{} // closed to stop the run loop
+	done            chan struct{} // closed when the run loop has exited
 }
 
 func (s *Supervisor) pluginDir(name string) string { return filepath.Join(s.DataDir, "plugins", name) }
@@ -135,6 +138,28 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		return err
 	}
 	defer ln.Close()
+	for name, m := range s.recipes {
+		p := &pluginProc{m: m, phase: "absent"}
+		s.procs[name] = p
+		st, stateErr := s.readState(name)
+		p.st = st
+		if name == "gp" {
+			if err := s.recoverGP(p, stateErr); err != nil {
+				s.setPhase(p, "failed", err.Error())
+				continue
+			}
+		}
+		if st.Version != "" {
+			p.phase = "stopped"
+		}
+	}
+	s.mu.Lock()
+	for _, p := range s.procs {
+		if p.st.Enabled && p.st.Version != "" && p.phase == "stopped" {
+			s.startLocked(p)
+		}
+	}
+	s.mu.Unlock()
 	go s.serveSocket(ctx, ln)
 	go s.tailPluginOutput(ctx)
 
@@ -142,18 +167,6 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	if s.ServeArgs != nil {
 		wg.Add(1)
 		go func() { defer wg.Done(); s.keepServe(ctx) }()
-	}
-	for name, m := range s.recipes {
-		p := &pluginProc{m: m, phase: "absent"}
-		s.procs[name] = p
-		st, _ := s.readState(name)
-		p.st = st
-		if st.Version != "" {
-			p.phase = "stopped"
-		}
-		if st.Enabled && st.Version != "" {
-			s.startLocked(p)
-		}
 	}
 	slog.Info("supervisor", "plugins", len(s.recipes), "socket", s.Socket, "root", s.root)
 	<-ctx.Done()
@@ -304,6 +317,8 @@ func (s *Supervisor) startLocked(p *pluginProc) {
 	if p.stop != nil {
 		return // already running
 	}
+	p.upVersion = ""
+	s.setPhase(p, "starting", "")
 	p.stop, p.done = make(chan struct{}), make(chan struct{})
 	go s.runLoop(p, p.stop, p.done)
 }
@@ -347,6 +362,15 @@ func (s *Supervisor) runLoop(p *pluginProc, stop, done chan struct{}) {
 		s.mu.Lock()
 		p.restarts++
 		s.setPhase(p, "failed", fmt.Sprintf("процесс завершился: %v", err))
+		if errors.Is(err, errGPUnready) {
+			// Keep failed API 2 storage and target stable for an explicit retry.
+			// A new startup loop would repeatedly close the retry window.
+			if p.stop == stop {
+				p.stop = nil
+			}
+			s.mu.Unlock()
+			return
+		}
 		s.mu.Unlock()
 		slog.Warn("plugin exited", "plugin", p.m.Name, "err", err)
 		if time.Since(started) > 10*time.Minute {
@@ -366,7 +390,20 @@ func (s *Supervisor) runLoop(p *pluginProc, stop, done chan struct{}) {
 
 // runOnce starts the plugin and waits for it to exit or for stop.
 func (s *Supervisor) runOnce(p *pluginProc, stop chan struct{}) error {
-	dir, err := filepath.EvalSymlinks(filepath.Join(s.pluginDir(p.m.Name), "current"))
+	s.mu.Lock()
+	version := p.st.Version
+	s.mu.Unlock()
+	link := filepath.Join(s.pluginDir(p.m.Name), "current")
+	if p.m.Name == "gp" {
+		target, err := os.Readlink(link)
+		if err != nil || target != filepath.Join("versions", version) {
+			return fmt.Errorf("ссылка запуска GP не совпадает с сохранённой версией %s", version)
+		}
+		if _, err := s.gpSchema(p, version, false); err != nil {
+			return err
+		}
+	}
+	dir, err := filepath.EvalSymlinks(link)
 	if err != nil {
 		return fmt.Errorf("нет установленной версии: %w", err)
 	}
@@ -378,9 +415,6 @@ func (s *Supervisor) runOnce(p *pluginProc, stop chan struct{}) error {
 	if err := freshTmp(s.pluginTmp(p.m.Name)); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	version := p.st.Version
-	s.mu.Unlock()
 	argv := append([]string{filepath.Join(dir, p.m.Run[0])}, p.m.Run[1:]...)
 	cmd := s.command(argv, p.m.Caps)
 	cmd.Dir = dir
@@ -393,9 +427,19 @@ func (s *Supervisor) runOnce(p *pluginProc, stop chan struct{}) error {
 		"argv", strings.Join(argv, " "), "caps", strings.Join(p.m.Caps, ","), "tmpdir", s.pluginTmp(p.m.Name))
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	go s.watchHealth(p, stop)
+	healthCtx, cancelHealth := context.WithCancel(context.Background())
+	defer cancelHealth()
+	healthFailed := make(chan error, 1)
+	go func() {
+		if err := s.watchHealth(healthCtx, p, version, cmd.Process.Pid); err != nil {
+			healthFailed <- err
+		}
+	}()
 	select {
 	case err := <-exited:
+		return err
+	case err := <-healthFailed:
+		killGroup(cmd, exited)
 		return err
 	case <-stop:
 		killGroup(cmd, exited)
@@ -452,39 +496,86 @@ func (s *Supervisor) tailPluginOutput(ctx context.Context) {
 }
 
 // watchHealth marks the plugin running once its health path answers.
-func (s *Supervisor) watchHealth(p *pluginProc, stop chan struct{}) {
+func (s *Supervisor) watchHealth(ctx context.Context, p *pluginProc, version string, pid int) error {
 	deadline := time.Now().Add(s.HealthTimeout)
+	ctxProbe := ctx
+	client := s.http
+	if p.m.Name == "gp" {
+		client = s.gpProbeClient()
+	}
+	api2 := p.m.Name == "gp" && gpAPI2Version(version)
+	if api2 {
+		var cancelProbe context.CancelFunc
+		ctxProbe, cancelProbe = context.WithDeadline(ctx, deadline)
+		defer cancelProbe()
+	}
 	var last string
-	for time.Now().Before(deadline) {
+	for time.Now().Before(deadline) && ctxProbe.Err() == nil {
 		select {
-		case <-stop:
-			return
+		case <-ctxProbe.Done():
+			continue
 		case <-time.After(s.HealthTimeout / 45):
 		}
-		resp, err := s.http.Get("http://" + p.m.Listen + p.m.Health)
+		req, _ := http.NewRequestWithContext(ctxProbe, http.MethodGet, "http://"+p.m.Listen+p.m.Health, nil)
+		resp, err := client.Do(req)
 		if err != nil {
 			last = err.Error()
 		} else {
 			resp.Body.Close()
 			last = resp.Status
 			if resp.StatusCode == http.StatusOK {
+				var rollbackBlocked string
+				if api2 {
+					if err := s.verifyGPHealth(ctxProbe, p, resp.Header, version, pid); err != nil {
+						last = err.Error()
+						continue
+					}
+					s.mu.Lock()
+					previous := p.st.Previous
+					s.mu.Unlock()
+					if previous != "" {
+						if _, err := s.gpSchema(p, previous, true); err != nil {
+							rollbackBlocked = err.Error()
+						}
+					}
+				}
 				s.mu.Lock()
-				if p.phase == "starting" {
+				if ctx.Err() == nil && p.phase == "starting" {
+					if api2 && p.st.GPInitializing != "" {
+						ready := p.st
+						ready.GPInitializing = ""
+						if err := s.writeState(p.m.Name, ready); err != nil {
+							s.mu.Unlock()
+							last = "не удалось записать готовность GP: " + err.Error()
+							continue
+						}
+						p.st = ready
+					}
+					if api2 {
+						p.rollbackBlocked = rollbackBlocked
+					}
 					s.setPhase(p, "running", "")
 					p.upVersion = p.st.Version
 					slog.Info("plugin running", "plugin", p.m.Name, "version", p.st.Version)
 				}
 				s.mu.Unlock()
-				return
+				return nil
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	if api2 {
+		return fmt.Errorf("%w за %s: %s", errGPUnready, s.HealthTimeout, last)
+	}
 	s.mu.Lock()
-	if p.phase == "starting" {
+	if ctx.Err() == nil && p.phase == "starting" {
 		p.lastErr = "не отвечает на " + p.m.Health + " за " + s.HealthTimeout.String()
 		slog.Debug("plugin health: no answer", "plugin", p.m.Name, "url", "http://"+p.m.Listen+p.m.Health, "last", last)
 	}
 	s.mu.Unlock()
+	return nil
 }
 
 // command wraps argv so it runs as uid 0 with only the given capabilities
@@ -582,6 +673,9 @@ func (s *Supervisor) point(name, version string) error {
 // version doesn't come up healthy, switches back.
 func (s *Supervisor) install(p *pluginProc, version string) {
 	name := p.m.Name
+	if name == "gp" {
+		defer p.gpLifecycle.Unlock()
+	}
 	fail := func(msg string) {
 		s.mu.Lock()
 		p.installing = false
@@ -611,6 +705,26 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 		fail("после установки нет исполняемого " + p.m.Run[0])
 		return
 	}
+	var initializing string
+	if name == "gp" {
+		if !p.gpSwitch.TryLock() {
+			fail(errGPBusy.Error())
+			return
+		}
+		defer p.gpSwitch.Unlock()
+		if err := s.gpIdle(p); err != nil {
+			fail(err.Error())
+			return
+		}
+		mode, err := s.gpSchema(p, version, false)
+		if err != nil {
+			fail(err.Error())
+			return
+		}
+		if gpAPI2Version(version) && mode != "reuse" {
+			initializing = mode
+		}
+	}
 	final := filepath.Join(versions, version)
 	s.mu.Lock()
 	old := p.st
@@ -619,9 +733,22 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 	s.stopAndWait(p)
 	// any step failing from here puts back what ran: its directory, the
 	// current link and state.json as they were, and starts it again
-	same := old.Version == version
+	replace := old.Version == version
+	if name == "gp" && !replace {
+		_, err := os.Lstat(final)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			fail(err.Error())
+			if wasRunning {
+				s.mu.Lock()
+				s.startLocked(p)
+				s.mu.Unlock()
+			}
+			return
+		}
+		replace = err == nil
+	}
 	putBack := func(err error) {
-		if same {
+		if replace {
 			if _, serr := os.Stat(final + ".old"); serr == nil {
 				os.RemoveAll(final)
 				os.Rename(final+".old", final)
@@ -630,6 +757,11 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 		if old.Version != "" {
 			if perr := s.point(name, old.Version); perr != nil {
 				slog.Error("plugin install: the old version's link not restored", "plugin", name, "err", perr)
+			}
+		} else if name == "gp" {
+			link := filepath.Join(s.pluginDir(name), "current")
+			if target, readErr := os.Readlink(link); readErr == nil && target == filepath.Join("versions", version) {
+				os.Remove(link)
 			}
 		}
 		msg := "установка не удалась: " + err.Error()
@@ -643,7 +775,7 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 			s.mu.Unlock()
 		}
 	}
-	if same {
+	if replace {
 		os.RemoveAll(final + ".old")
 		if err := os.Rename(final, final+".old"); err != nil {
 			putBack(err)
@@ -654,7 +786,7 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 		putBack(err)
 		return
 	}
-	next := PluginState{Enabled: true, Version: version, Previous: old.Previous}
+	next := PluginState{Enabled: true, Version: version, Previous: old.Previous, GPInitializing: initializing}
 	if old.Version != "" && old.Version != version {
 		next.Previous = old.Version
 	}
@@ -666,12 +798,13 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 		putBack(err)
 		return
 	}
-	if same {
+	if replace {
 		os.RemoveAll(final + ".old")
 	}
 	s.pruneVersions(name, next)
 	s.mu.Lock()
 	p.st, p.restarts, p.notice, p.upVersion = next, 0, "", ""
+	p.rollbackBlocked = ""
 	s.startLocked(p)
 	s.mu.Unlock()
 	slog.Info("plugin installed", "plugin", name, "version", version)
@@ -683,6 +816,14 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 	if s.waitRunning(p, version) {
 		return
 	}
+	if name == "gp" {
+		// The candidate migrates during startup. Stop it before inspecting
+		// the database to prevent a late migration after the guard runs.
+		s.stopAndWait(p)
+		s.mu.Lock()
+		s.setPhase(p, "failed", "")
+		s.mu.Unlock()
+	}
 	if next.Previous == "" {
 		s.mu.Lock()
 		p.notice = "версия " + version + " установлена, но не запустилась — см. журнал работы"
@@ -692,7 +833,7 @@ func (s *Supervisor) install(p *pluginProc, version string) {
 	if err := s.rollback(p, "версия "+version+" не запустилась — вернул "+next.Previous); err != nil {
 		slog.Error("plugin rollback failed", "plugin", name, "err", err)
 		s.mu.Lock()
-		p.notice = "версия " + version + " не запустилась, откат не удался: " + err.Error()
+		p.notice = "версия " + version + " не запустилась, откат не выполнен: " + err.Error()
 		s.mu.Unlock()
 	}
 }
@@ -734,7 +875,7 @@ func (s *Supervisor) waitRunning(p *pluginProc, version string) bool {
 	deadline := time.Now().Add(s.HealthTimeout + 5*time.Second)
 	for time.Now().Before(deadline) {
 		s.mu.Lock()
-		up := p.upVersion == version
+		up := p.phase == "running" && p.upVersion == version
 		s.mu.Unlock()
 		if up {
 			return true
@@ -754,21 +895,42 @@ func (s *Supervisor) rollback(p *pluginProc, why string) error {
 	if _, err := os.Stat(filepath.Join(s.pluginDir(p.m.Name), "versions", st.Previous)); err != nil {
 		return errors.New("предыдущая версия удалена")
 	}
+	if p.m.Name == "gp" {
+		if err := s.gpRollbackAllowed(p, st.Previous); err != nil {
+			return err
+		}
+	}
 	s.stopAndWait(p)
 	next := PluginState{Enabled: true, Version: st.Previous, Previous: st.Version}
 	if err := s.point(p.m.Name, next.Version); err != nil {
 		return err
 	}
 	if err := s.writeState(p.m.Name, next); err != nil {
+		if p.m.Name == "gp" {
+			// Preserve the durable target even if switching the pointer had
+			// succeeded before persisting the rollback.
+			if restoreErr := s.point(p.m.Name, st.Version); restoreErr != nil {
+				return errors.Join(err, restoreErr)
+			}
+			s.mu.Lock()
+			if st.Enabled && why == "" {
+				s.startLocked(p)
+			}
+			s.mu.Unlock()
+		}
 		return err
 	}
 	s.mu.Lock()
 	p.st, p.restarts = next, 0
+	p.rollbackBlocked = ""
 	s.startLocked(p)
 	if why != "" {
 		p.notice = why
 	}
 	s.mu.Unlock()
+	if p.m.Name == "gp" {
+		s.gpRollbackAllowed(p, next.Previous)
+	}
 	slog.Warn("plugin rolled back", "plugin", p.m.Name, "to", next.Version, "why", why)
 	return nil
 }
@@ -799,13 +961,21 @@ func (s *Supervisor) serveSocket(ctx context.Context, ln net.Listener) {
 
 func (s *Supervisor) handleConn(c net.Conn) {
 	defer c.Close()
-	c.SetDeadline(time.Now().Add(10 * time.Second))
+	c.SetDeadline(time.Now().Add(14 * time.Second))
 	var req supReq
 	if err := json.NewDecoder(io.LimitReader(c, 4<<10)).Decode(&req); err != nil {
-		json.NewEncoder(c).Encode(supResp{Error: "bad request"})
+		jsonReply(c, supResp{Error: "bad request"})
 		return
 	}
-	json.NewEncoder(c).Encode(s.handle(req))
+	if req.Op == "gp_lease" && req.Name == "gp" {
+		s.serveGPLease(c)
+		return
+	}
+	jsonReply(c, s.handle(req))
+}
+
+func jsonReply(c net.Conn, resp supResp) error {
+	return json.NewEncoder(c).Encode(resp)
 }
 
 func (s *Supervisor) handle(req supReq) supResp {
@@ -826,6 +996,12 @@ func (s *Supervisor) handle(req supReq) supResp {
 	s.mu.Unlock()
 	if p == nil {
 		return supResp{Error: "нет такого плагина: " + req.Name}
+	}
+	if p.m.Name == "gp" {
+		switch req.Op {
+		case "install", "enable", "disable", "restart", "rollback":
+			return s.handleGPLifecycle(p, req)
+		}
 	}
 	switch req.Op {
 	case "install":
@@ -911,6 +1087,13 @@ func (s *Supervisor) list() []PluginInfo {
 			API: p.m.API, Caps: append([]string{}, p.m.Caps...), Listen: p.m.Listen, DefaultVersion: p.m.DefaultVersion,
 			Enabled: p.st.Enabled, Version: p.st.Version, Previous: p.st.Previous,
 			Phase: ph, Restarts: p.restarts, LastError: p.lastErr, Notice: p.notice,
+		}
+		if name == "gp" {
+			info.RuntimeRunning = p.installing && p.phase == "running"
+			info.RollbackBlocked = p.rollbackBlocked
+			if p.rollbackBlocked != "" {
+				info.Previous = ""
+			}
 		}
 		if !p.since.IsZero() {
 			info.Since = p.since.Unix()

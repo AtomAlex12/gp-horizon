@@ -130,9 +130,10 @@ func LoadRecipes(dir string) (map[string]*Manifest, error) {
 
 // PluginState is plugins/<name>/state.json, kept by the supervisor.
 type PluginState struct {
-	Enabled  bool   `json:"enabled"`
-	Version  string `json:"version,omitempty"`  // the one "current" points at
-	Previous string `json:"previous,omitempty"` // kept for rollback
+	Enabled        bool   `json:"enabled"`
+	Version        string `json:"version,omitempty"`         // the one "current" points at
+	Previous       string `json:"previous,omitempty"`        // kept for rollback
+	GPInitializing string `json:"gp_initializing,omitempty"` // proven fresh/legacy initialization until readiness
 }
 
 // PluginInfo is one row of GET /ctl/v1/plugins.
@@ -150,13 +151,16 @@ type PluginInfo struct {
 	Version        string   `json:"version,omitempty"`
 	Previous       string   `json:"previous,omitempty"`
 	// Phase: absent | installing | stopped | starting | running | failed
-	Phase     string `json:"phase"`
-	Since     int64  `json:"since,omitempty"` // unix: when the phase began
-	Restarts  int    `json:"restarts"`
-	LastError string `json:"last_error,omitempty"` // the process: why it exited / isn't answering
+	Phase string `json:"phase"`
+	// RuntimeRunning means the current GP remains available during preparation.
+	RuntimeRunning bool   `json:"runtime_running,omitempty"`
+	Since          int64  `json:"since,omitempty"` // unix: when the phase began
+	Restarts       int    `json:"restarts"`
+	LastError      string `json:"last_error,omitempty"` // the process: why it exited / isn't answering
 	// Notice: the last install/rollback event worth telling ("вернул v0.4.2"),
 	// kept until the next successful install.
-	Notice string `json:"notice,omitempty"`
+	Notice          string `json:"notice,omitempty"`
+	RollbackBlocked string `json:"rollback_blocked,omitempty"`
 }
 
 func sortedInfos(m map[string]PluginInfo) []PluginInfo {
@@ -184,6 +188,7 @@ type supReq struct {
 type supResp struct {
 	OK      bool           `json:"ok"`
 	Error   string         `json:"error,omitempty"`
+	Busy    bool           `json:"busy,omitempty"`
 	Plugins []PluginInfo   `json:"plugins,omitempty"`
 	Log     string         `json:"log,omitempty"`
 	Logs    []LogEntry     `json:"logs,omitempty"`

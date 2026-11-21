@@ -15,9 +15,6 @@
   import Login from './lib/views/Login.svelte';
   import Setup from './lib/views/Setup.svelte';
   import Plugins from './lib/views/Plugins.svelte';
-  import Gp2Search from './lib/Gp2Search.svelte';
-  import Gp2Data from './lib/Gp2Data.svelte';
-  import GpGate from './lib/views/GpGate.svelte';
   import Runs from './lib/views/Runs.svelte';
   import Results from './lib/views/Results.svelte';
   import Strategies from './lib/views/Strategies.svelte';
@@ -50,11 +47,13 @@
   // The plugin host and GP's strategy search live in nuxk-controller on the
   // Pi. The router build (lite) leaves them out — tabs and code: a mips
   // router has nothing to run them with.
-  const PI_ONLY = ['runs', 'results', 'strategies', 'gpdata', 'gpservice', 'plugins'];
+  const GP_TABS = ['runs', 'results', 'strategies', 'gpdata', 'gpservice'];
+  const isGpTab = (key: string) => GP_TABS.includes(key);
+  const PI_ONLY = [...GP_TABS, 'plugins'];
   const shown = (k: string) => !(__LITE__ && PI_ONLY.includes(k));
   const NAV = [
     { title: 'Статус', items: ['dashboard', 'conns', 'devices'] },
-    { title: 'GP Plane', items: ['runs', 'strategies', 'results', 'gpdata', 'gpservice', 'decisions'] },
+    { title: __LITE__ ? 'GP Plane' : 'Инструменты', items: ['runs', 'decisions'] },
     { title: 'Списки и данные', items: ['lists', 'dns'] },
     { title: 'Движки', items: ['nfqws2', 'usque', 'xray'] },
     { title: 'Управление', items: ['logs', 'plugins', 'system'] },
@@ -72,14 +71,20 @@
   };
   let tab = $state(fromHash());
   let menuOpen = $state(false);
-  function go(t: string) {
+  let gpVisited = $state(!__LITE__ && isGpTab(fromHash()));
+  let gpActive = $derived(!__LITE__ && isGpTab(tab));
+  function selectTab(t: string) {
     tab = t;
+    if (!__LITE__ && isGpTab(t)) gpVisited = true;
+  }
+  function go(t: string) {
+    selectTab(t);
     menuOpen = false;
     if (location.hash.slice(1) !== t) history.replaceState(null, '', `#${t}`);
     window.scrollTo(0, 0);
   }
   $effect(() => {
-    const on = () => (tab = fromHash());
+    const on = () => selectTab(fromHash());
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
   });
@@ -174,9 +179,10 @@
         <div class="nav-title">{g.title}</div>
         {#each g.items as k (k)}
           {@const e = byKind.get(k as EngineKind)}
-          <button class="nav-item" class:active={tab === k} aria-current={tab === k ? 'page' : undefined} onclick={() => go(k)}>
+          {@const selected = k === 'runs' ? gpActive : tab === k}
+          <button class={['nav-item', { active: selected }]} aria-current={selected ? 'page' : undefined} onclick={() => go(k)}>
             <Icon name={TABS[k].icon} />
-            <span>{TABS[k].label}</span>
+            <span>{k === 'runs' ? 'GP Plane' : TABS[k].label}</span>
             {#if e}
               <span class="dot {healthDot(e)} end"></span>
             {:else if k === 'lists' && conflicts}
@@ -195,7 +201,7 @@
   <div class="main">
     <header class="top">
       <button class="ghost sm menu-btn" onclick={() => (menuOpen = true)} aria-label="Меню"><Icon name="menu" size={16} /></button>
-      <h1>{TABS[tab].label}</h1>
+      <h1>{gpActive ? 'GP Plane' : TABS[tab].label}</h1>
       <span class="spacer"></span>
       {#if node.info?.role === 'stand'}
         <span class="chip deg" title="Тестовый стенд в Docker на Pi — не роутер">стенд, не роутер</span>
@@ -234,16 +240,6 @@
           <Logs {go} />
         {:else if !__LITE__ && tab === 'plugins'}
           <Plugins />
-        {:else if !__LITE__ && tab === 'runs'}
-          <GpGate {go} active={tab}>{#snippet api2()}<Gp2Search />{/snippet}<Runs {go} /></GpGate>
-        {:else if !__LITE__ && tab === 'results'}
-          <GpGate {go} active={tab}>{#snippet api2()}<Gp2Data section='history' />{/snippet}<Results {go} /></GpGate>
-        {:else if !__LITE__ && tab === 'strategies'}
-          <GpGate {go} active={tab}>{#snippet api2()}<Gp2Data section='strategies' />{/snippet}<Strategies /></GpGate>
-        {:else if !__LITE__ && tab === 'gpdata'}
-          <GpGate {go} active={tab}>{#snippet api2()}<Gp2Data section='lists' {go} />{/snippet}<GpData /></GpGate>
-        {:else if !__LITE__ && tab === 'gpservice'}
-          <GpGate {go} active={tab}>{#snippet api2()}<Gp2Data section='service' {go} />{/snippet}<GpData /></GpGate>
         {:else if tab === 'system'}
           <System {go} />
         {:else if tab === 'dns'}
@@ -254,6 +250,23 @@
           <EngineView kind={tab} {go} />
         {:else if SOON[tab]}
           <Soon title={TABS[tab].label} what={SOON[tab]} />
+        {/if}
+        {#if !__LITE__ && (gpVisited || gpActive)}
+          <div hidden={!gpActive}>
+            {#await import('./lib/views/GpGate.svelte')}
+              <p class="muted">Загрузка GP Plane…</p>
+            {:then { default: GpGate }}
+              <GpGate {go} active={tab} visible={gpActive}>
+                {#if tab === 'runs'}<Runs {go} />
+                {:else if tab === 'results'}<Results {go} />
+                {:else if tab === 'strategies'}<Strategies />
+                {:else if tab === 'gpdata' || tab === 'gpservice'}<GpData />
+                {/if}
+              </GpGate>
+            {:catch}
+              <p class="err-text" role="alert">Не удалось загрузить GP Plane. Обновите страницу.</p>
+            {/await}
+          </div>
         {/if}
       {/if}
     </main>

@@ -14,7 +14,7 @@ const notices = (lite: boolean): Plugin => ({
       ['clsx', 'clsx/license'],
       ['vite', 'vite/LICENSE.md'],
     ];
-    if (!lite) parts.push(['@gp-plane/gp-ui', '@gp-plane/gp-ui/LICENSE']);
+    if (!lite) parts.push(['@gp-plane/gp-ui', '@gp-plane/gp-ui/LICENSE'], ['fflate', 'fflate/LICENSE'], ['@noble/hashes', '@noble/hashes/LICENSE']);
     const nm = new URL('./node_modules/', import.meta.url); // wherever vite is started from
     const source = parts.map(([name, file]) => `${name}\n\n${readFileSync(new URL(file, nm), 'utf8').trim()}\n`).join('\n---\n\n');
     this.emitFile({ type: 'asset', fileName: 'THIRD-PARTY-NOTICES.txt', source });

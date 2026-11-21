@@ -47,6 +47,7 @@ func NewPluginHost(socket string) *PluginHost {
 }
 
 var errNoHost = errors.New("контроллер запущен без хоста плагинов")
+var errGPBusy = errors.New("GP занят: дождитесь завершения операции")
 
 func (h *PluginHost) call(req supReq) (supResp, error) {
 	if h == nil || h.Socket == "" {
@@ -69,6 +70,36 @@ func (h *PluginHost) call(req supReq) (supResp, error) {
 		return resp, errors.New(resp.Error)
 	}
 	return resp, nil
+}
+
+// gpLease is held until the proxy's upstream call completes or its
+// controller process exits. The supervisor owns the actual switch lock.
+func (h *PluginHost) gpLease() (net.Conn, error) {
+	if h == nil || h.Socket == "" {
+		return nil, errNoHost
+	}
+	c, err := net.DialTimeout("unix", h.Socket, 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	err = json.NewEncoder(c).Encode(supReq{Op: "gp_lease", Name: "gp"})
+	if err == nil {
+		var resp supResp
+		err = json.NewDecoder(io.LimitReader(c, 4<<10)).Decode(&resp)
+		switch {
+		case err != nil:
+		case resp.OK:
+			c.SetDeadline(time.Time{})
+			return c, nil
+		case resp.Busy:
+			err = errGPBusy
+		default:
+			err = errors.New(resp.Error)
+		}
+	}
+	c.Close()
+	return nil, err
 }
 
 // LogsSince is the host's own log after its seq.

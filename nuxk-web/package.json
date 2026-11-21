@@ -17,7 +17,7 @@
     "gen:gp": "openapi-typescript ../nuxk-controller/plugins/gp/openapi.json -o src/lib/gp-schema.d.ts && openapi-typescript ../nuxk-controller/plugins/gp/openapi-v2.json -o src/lib/gp2-schema.d.ts"
   },
   "devDependencies": {
-    "@gp-plane/gp-ui": "file:vendor/gp-plane-gp-ui-0.1.0-s2a.1.tgz",
+    "@gp-plane/gp-ui": "file:vendor/gp-plane-gp-ui-0.2.0-ui2.11.tgz",
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
     "@tsconfig/svelte": "^5.0.4",
     "@types/node": "^22.20.5",

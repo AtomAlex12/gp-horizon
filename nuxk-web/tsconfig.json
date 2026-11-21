@@ -9,7 +9,8 @@
     "checkJs": true,
     "isolatedModules": true,
     "moduleResolution": "bundler",
-    "strict": true
+    "strict": true,
+    "paths": { "@gp-plane/gp-ui/api2": ["./src/lib/gp-ui-api2.d.ts"] }
   },
   "include": ["src/**/*.ts", "src/**/*.js", "src/**/*.svelte", "vite.config.ts"]
 }

@@ -134,6 +134,7 @@
       <p class="hint">{p.description}</p>
 
       {#if p.notice}<div class="banner deg note">{p.notice}</div>{/if}
+      {#if p.rollback_blocked}<div class="banner warn note">{p.rollback_blocked}</div>{/if}
       {#if p.last_error && p.phase !== 'running'}<div class="err-text note">{p.last_error}</div>{/if}
 
       <dl class="kv">
