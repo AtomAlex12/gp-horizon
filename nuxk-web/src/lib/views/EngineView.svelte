@@ -19,7 +19,7 @@
   const domains = $derived(
     kind === 'nfqws2'
       ? (plane?.desync ?? [])
-      : (plane?.lists ?? []).filter((l) => l.mode === MODE[kind]).flatMap((l) => l.domains),
+      : [...new Set((plane?.lists ?? []).filter((l) => l.mode === MODE[kind]).flatMap((l) => l.domains))],
   );
   const autoEps = $derived(all.filter((x) => x.kind !== 'nfqws2' && x.endpoint).map((x) => `${x.endpoint} · ${x.kind}`));
 
