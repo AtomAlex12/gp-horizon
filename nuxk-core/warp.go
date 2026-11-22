@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"nuxk.dev/horizon/core/internal/plane/keenetic"
+	"nuxk.dev/horizon/core/internal/state"
 	"os"
 	"path/filepath"
 
@@ -106,4 +110,38 @@ func restoreNativeWarpProfile(ctx context.Context, native *keeneticwg.Adapter, d
 		return err
 	}
 	return native.RestoreProfile(ctx, id, profile.Protocol, settings)
+}
+
+func adoptManualNativeWarp(ctx context.Context, cfg config.Config, st *state.Store, native *keeneticwg.Adapter) error {
+	intent, err := st.LoadDesired(engine.KindUsque)
+	if err != nil {
+		return err
+	}
+	if intent.Run != nil && !*intent.Run {
+		return errors.New("WARP остановлен по сохранённой настройке Horizon")
+	}
+	router := keenetic.New(cfg.Plane.RCI)
+	p := plane.NewManager(router, st, plane.Config{
+		Apply: cfg.Plane.Apply, WarpNativeIface: native.NativeInterface(),
+		Ifaces: map[plane.Mode]string{plane.ModeWarp: cfg.Plane.IfaceWarp, plane.ModeVless: cfg.Plane.IfaceVless},
+	})
+	legacy := &entware.Routing{Addr: cfg.WarpAWGDNSAddr(), Script: engine.Exec{Script: cfg.WarpAWGDriver}, RCI: router, Store: st}
+	return p.AdoptNativeWarp(ctx, func(ctx context.Context) error {
+		if err := native.Preflight(ctx); err != nil {
+			return err
+		}
+		probe, err := native.Probe(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if !probe.OK {
+			return fmt.Errorf("проверка штатного WARP: %s", probe.Reason)
+		}
+		return nil
+	}, func(ctx context.Context) error {
+		if err := legacy.Script.Action(ctx, "stop-if-owned"); err != nil {
+			return err
+		}
+		return legacy.Set(ctx, nil, false)
+	})
 }

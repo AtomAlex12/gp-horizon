@@ -64,7 +64,8 @@ func cloudflare(ctx context.Context, iface string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/opt/bin/curl", "-4fsS", "--noproxy", "*", "--interface", "if!"+iface,
-		"--max-time", "10", "https://www.cloudflare.com/cdn-cgi/trace").Output()
+		"--max-time", "10", "--resolve", "one.one.one.one:443:1.1.1.1",
+		"https://one.one.one.one/cdn-cgi/trace").Output()
 	return string(out), err
 }
 

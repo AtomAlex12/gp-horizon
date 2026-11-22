@@ -246,7 +246,7 @@ func (m *Manager) setFirmwareWarp(ctx context.Context, transport string, want []
 		if op.Group != warpGroup || (op.Kind == OpAddRoute && op.Interface == AWGDevice) {
 			continue
 		}
-		if err := m.B.Apply(ctx, op); err != nil {
+		if err := m.applyWarpOp(ctx, op); err != nil {
 			return err
 		}
 	}
@@ -267,6 +267,96 @@ func (m *Manager) setFirmwareWarp(ctx context.Context, transport string, want []
 			if op.Group == warpGroup {
 				return errors.New("KeeneticOS не подтвердил привязку списка WARP")
 			}
+		}
+	}
+	return nil
+}
+
+// applyWarpOp handles firmware that replaces the previous DNS route as a side
+// effect of adding its replacement. An authorization error still fails.
+func (m *Manager) applyWarpOp(ctx context.Context, op Op) error {
+	err := m.B.Apply(ctx, op)
+	if err == nil || op.Group != warpGroup || op.Kind != OpDelRoute ||
+		!strings.Contains(err.Error(), "unable to find the DNS route rule with index") {
+		return err
+	}
+	obs, readErr := m.B.Observe(ctx)
+	if readErr != nil {
+		return errors.Join(err, readErr)
+	}
+	for _, r := range obs.Routes {
+		if r.Group == op.Group && strings.EqualFold(r.Interface, op.Interface) {
+			return err
+		}
+	}
+	return nil
+}
+
+// AdoptNativeWarp records a native route already selected in KeeneticOS. The
+// caller supplies the connectivity and cleanup checks for the old transport.
+func (m *Manager) AdoptNativeWarp(ctx context.Context, verify, cleanup func(context.Context) error) error {
+	m.edit.Lock()
+	defer m.edit.Unlock()
+	m.run.Lock()
+	defer m.run.Unlock()
+	iface := m.Cfg.WarpNativeIface
+	if !m.Cfg.Apply || iface == "" || strings.EqualFold(iface, m.Cfg.Ifaces[ModeWarp]) ||
+		strings.EqualFold(iface, m.Cfg.Ifaces[ModeVless]) {
+		return errors.New("для перехода на штатный WARP нужен отдельный интерфейс WireGuard")
+	}
+	d, err := m.Desired()
+	if err != nil {
+		return err
+	}
+	if d.WarpTransport != WarpAWG || d.WarpNativeIface != "" {
+		return errors.New("сохранённый транспорт WARP изменился")
+	}
+	if err := m.checkNativeWarpRoute(ctx, d); err != nil {
+		return err
+	}
+	if err := verify(ctx); err != nil {
+		return err
+	}
+	if err := cleanup(ctx); err != nil {
+		return err
+	}
+	if err := m.checkNativeWarpRoute(ctx, d); err != nil {
+		return err
+	}
+	d.WarpNativeIface = iface
+	if err := m.Store.SaveJSON(stateName, d); err != nil {
+		return err
+	}
+	m.Kick()
+	return nil
+}
+
+func (m *Manager) checkNativeWarpRoute(ctx context.Context, d Desired) error {
+	iface := m.Cfg.WarpNativeIface
+	obs, err := m.B.Observe(ctx)
+	if err != nil {
+		return err
+	}
+	routes := 0
+	for _, r := range obs.Routes {
+		if r.Group == warpGroup {
+			if r.Interface != iface || r.Auto != (d.OnDown != OnDownBlock) {
+				return errors.New("маршрут nuxk-warp в KeeneticOS не совпадает с настройками Horizon")
+			}
+			routes++
+		} else if strings.EqualFold(r.Interface, iface) {
+			return errors.New("выбранный интерфейс WireGuard используется другим списком Keenetic")
+		}
+	}
+	if routes != 1 || len(obs.Groups[warpGroup]) == 0 {
+		return errors.New("в KeeneticOS нужен один активный маршрут для списка nuxk-warp")
+	}
+	ops, _ := Plan(withAWG(Build(d, m.Cfg.Ifaces), iface), obs, false)
+	for _, op := range ops {
+		// The regular reconcile can add missing domains after the interface is
+		// adopted. Refuse to overwrite a hand-edited route or remove domains.
+		if op.Group == warpGroup && op.Kind != OpAddDomains {
+			return errors.New("содержимое списка nuxk-warp в KeeneticOS не совпадает с настройками Horizon")
 		}
 	}
 	return nil

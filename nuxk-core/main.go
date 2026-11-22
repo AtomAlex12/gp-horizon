@@ -31,6 +31,7 @@ import (
 	"nuxk.dev/horizon/core/internal/dns"
 	"nuxk.dev/horizon/core/internal/engine"
 	"nuxk.dev/horizon/core/internal/engine/amneziawg"
+	"nuxk.dev/horizon/core/internal/engine/keeneticwg"
 	"nuxk.dev/horizon/core/internal/engine/nfqws2"
 	"nuxk.dev/horizon/core/internal/engine/usque"
 	"nuxk.dev/horizon/core/internal/engine/xray"
@@ -134,6 +135,20 @@ func main() {
 	if err := st.LoadJSON("plane", &planeIntent); err != nil {
 		slog.Warn("warp: не удалось прочитать состояние маршрутизации", "err", err)
 	}
+	var pendingNativeWarp string
+	if cfg.Plane.Backend == "keenetic" && cfg.Plane.Apply && planeIntent.WarpTransport == plane.WarpAWG && planeIntent.WarpNativeIface == "" {
+		if native := keeneticwg.New(cfg.WarpNativeIface, cfg.WarpNativeDevice); native != nil {
+			recoverCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			err := adoptManualNativeWarp(recoverCtx, cfg, st, native)
+			cancel()
+			if err == nil {
+				planeIntent.WarpNativeIface = native.NativeInterface()
+			} else {
+				pendingNativeWarp = native.NativeInterface()
+				slog.Warn("warp: не удалось принять штатный маршрут", "err", err)
+			}
+		}
+	}
 	warpRuntime := makeWarp(cfg, planeIntent)
 	warpMux := warpRuntime.mux
 	scout := warpscout.New(cfg.WarpScoutCommand, filepath.Join(cfg.StateDir, "warpscout"))
@@ -191,9 +206,10 @@ func main() {
 	case "", "off":
 	case "keenetic":
 		pc := plane.Config{
-			WarpNativeIface: nativeWarp,
-			Ifaces:          map[plane.Mode]string{plane.ModeWarp: cfg.Plane.IfaceWarp, plane.ModeVless: cfg.Plane.IfaceVless},
-			Apply:           cfg.Plane.Apply, V6Deny: cfg.Plane.V6Deny, Every: cfg.Plane.Every,
+			WarpNativeIface:     nativeWarp,
+			WarpNativeCandidate: pendingNativeWarp,
+			Ifaces:              map[plane.Mode]string{plane.ModeWarp: cfg.Plane.IfaceWarp, plane.ModeVless: cfg.Plane.IfaceVless},
+			Apply:               cfg.Plane.Apply, V6Deny: cfg.Plane.V6Deny, Every: cfg.Plane.Every,
 		}
 		if _, ok := reg.Get(engine.KindNfqws2); ok {
 			// «DPI» list → nfqws2 hostlist, through the controller so it is

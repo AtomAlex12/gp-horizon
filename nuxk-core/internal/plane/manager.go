@@ -20,11 +20,12 @@ type Store interface {
 
 // Config is the plane's part of nuxk.conf.
 type Config struct {
-	WarpNativeIface string
-	Ifaces          map[Mode]string // mode → route target (PLANE_IFACE_WARP / _VLESS)
-	Apply           bool            // PLANE_APPLY=1: change the router; otherwise plan only
-	V6Deny          bool            // PLANE_V6=deny (default): refuse IPv6 to nuxk groups
-	Every           time.Duration   // reconcile period
+	WarpNativeIface     string
+	WarpNativeCandidate string          // preserve a manually bound route during incomplete adoption
+	Ifaces              map[Mode]string // mode → route target (PLANE_IFACE_WARP / _VLESS)
+	Apply               bool            // PLANE_APPLY=1: change the router; otherwise plan only
+	V6Deny              bool            // PLANE_V6=deny (default): refuse IPv6 to nuxk groups
+	Every               time.Duration   // reconcile period
 	// Desync pushes the DPI hostlist to nfqws2 (nil = no nfqws2 engine). An
 	// empty non-nil slice clears the list.
 	Desync func(ctx context.Context, domains []string) error
@@ -378,10 +379,15 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	}
 	want := Build(d, m.Cfg.Ifaces)
 	entwareAWG := d.WarpTransport == WarpAWG && d.WarpNativeIface == ""
+	manualNative := entwareAWG && m.Cfg.WarpNativeCandidate != "" && slices.ContainsFunc(obs.Routes, func(r Route) bool {
+		return r.Group == warpGroup && strings.EqualFold(r.Interface, m.Cfg.WarpNativeCandidate)
+	})
 	unavailableAWG := entwareAWG && m.AWG == nil || d.WarpNativeIface != "" && d.WarpNativeIface != m.Cfg.WarpNativeIface
 	if d.WarpTransport == WarpAWG {
 		iface := d.WarpNativeIface
-		if iface == "" {
+		if manualNative {
+			iface = m.Cfg.WarpNativeCandidate
+		} else if iface == "" {
 			iface = AWGDevice
 		}
 		want = withAWG(want, iface)
@@ -389,6 +395,9 @@ func (m *Manager) Reconcile(ctx context.Context) {
 			st.Warnings = append(st.Warnings, "настройки выбранного транспорта WARP недоступны")
 		}
 		st.Ifaces = map[Mode]string{ModeWarp: iface, ModeVless: m.Cfg.Ifaces[ModeVless]}
+	}
+	if manualNative {
+		st.Warnings = append(st.Warnings, "сохранён ручной маршрут WARP, принятие штатного туннеля ещё не завершено")
 	}
 	st.Warnings = append(st.Warnings, InfraWarnings(d)...)
 	if obs.Interfaces != nil {
@@ -424,17 +433,17 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		}
 	}
 	var awgErr error
-	if entwareAWG && m.AWG != nil {
+	if entwareAWG && m.AWG != nil && !manualNative {
 		awgErr = m.AWG.Set(ctx, warpNames(want, conflicts), d.OnDown == OnDownBlock)
 	}
 	for i, op := range ops {
-		if op.Group == warpGroup && (unavailableAWG || awgErr != nil) {
+		if op.Group == warpGroup && (unavailableAWG || manualNative || awgErr != nil) {
 			continue
 		}
 		if op.Kind == OpAddRoute && op.Group == warpGroup && op.Interface == AWGDevice {
 			continue // installed separately in Entware
 		}
-		if err := m.B.Apply(ctx, op); err != nil {
+		if err := m.applyWarpOp(ctx, op); err != nil {
 			st.Pending = pendingOnly(ops[i:])
 			fail(err)
 			return
