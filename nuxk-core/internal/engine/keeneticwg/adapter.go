@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,6 +91,13 @@ func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 		return info, errors.New("выбранный интерфейс WireGuard не найден в KeeneticOS")
 	}
 	info.Running = state == "up"
+	for _, counter := range []string{"rx_bytes", "tx_bytes"} {
+		data, err := os.ReadFile(filepath.Join("/sys/class/net", a.device, "statistics", counter))
+		value := strings.TrimSpace(string(data))
+		if _, parseErr := strconv.ParseUint(value, 10, 64); err == nil && parseErr == nil {
+			info.Detail[counter] = value
+		}
+	}
 	if info.Running {
 		info.Health = engine.HealthDegraded
 		if online == "yes" {
@@ -133,7 +143,7 @@ func (a *Adapter) Restart(ctx context.Context) error {
 
 func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 	start := time.Now()
-	p := engine.Probe{TS: start.Unix()}
+	p := engine.Probe{TS: start.Unix(), Detail: map[string]string{"transport": plane.WarpAWG}}
 	out, err := a.trace(ctx, a.device)
 	if err != nil {
 		p.Reason = "no-response"
@@ -144,7 +154,7 @@ func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 		}
 		return p, nil
 	}
-	p.Detail = make(map[string]string)
+	var address netip.Addr
 	for _, line := range strings.Split(out, "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
@@ -154,12 +164,17 @@ func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 		case "warp", "colo", "loc":
 			p.Detail[k] = v
 		case "ip":
-			p.EgressIP = v
+			address, _ = netip.ParseAddr(v)
 		}
 	}
 	p.RTTms = float64(time.Since(start).Milliseconds())
-	p.OK = p.Detail["warp"] == "on" || p.Detail["warp"] == "plus"
-	if !p.OK {
+	p.OK = address.IsValid() && (p.Detail["warp"] == "on" || p.Detail["warp"] == "plus")
+	switch {
+	case p.OK:
+		p.EgressIP = address.String()
+	case !address.IsValid():
+		p.Reason = "no-response"
+	default:
 		p.Reason = "warp-off"
 	}
 	return p, nil

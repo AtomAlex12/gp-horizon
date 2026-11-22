@@ -11,6 +11,8 @@
 #                     the old version back by itself if the new one won't start
 #   nuxk rollback     the version before the last update, back
 #   nuxk warp         add WARP (usque)       nuxk vless   add VLESS (xray)
+#   nuxk awg          install Horizon's AmneziaWG component
+#   nuxk scout        install Horizon's WARPSCOUT component
 #   nuxk dns          add SmartDNS (beta): the panel's «DNS» can use it instead
 #                     of nuxk's own DNS; nuxk nfqws2 — add nfqws2-keenetic
 #   nuxk uninstall    remove nuxk; the router's own settings stay
@@ -75,6 +77,8 @@ P_NFQ_LIST=/opt/etc/nfqws2/lists/user.list
 P_NFQ_FEED=/opt/etc/opkg/nfqws2-keenetic.conf
 P_USQUE=/opt/etc/init.d/S51usque
 P_AWG=/opt/libexec/nuxk/warp-awg-device
+P_AWG_BUNDLE=/opt/libexec/nuxk/amneziawg
+P_SCOUT=/opt/libexec/nuxk/warpscout
 P_XRAY=/opt/sbin/xray
 P_XRAY_INIT=/opt/etc/init.d/S52xray-nuxk
 P_SMARTDNS=/opt/sbin/smartdns
@@ -186,8 +190,11 @@ run() {
 
 # --- downloads -------------------------------------------------------------------------
 
-TMP=""
+TMP="" AWG_STAGE="" AWG_LOCK="" SCOUT_STAGE=""
 cleanup() {
+    [ -n "$SCOUT_STAGE" ] && rm -f "$SCOUT_STAGE"
+    [ -n "$AWG_STAGE" ] && rm -rf "$AWG_STAGE"
+    [ -n "$AWG_LOCK" ] && rmdir "$AWG_LOCK" 2>/dev/null
     [ -n "$TMP" ] && rm -rf "$TMP"
     # after `nuxk update` handed over to the new release's script: its folder
     case "${NUXK_OLD_TMP:-}" in */nuxk-setup.*) rm -rf "$NUXK_OLD_TMP" ;; esac
@@ -242,7 +249,7 @@ sum_ok() { # sum_ok NAME — $TMP/NAME is the release's, or the run stops
 # router checks it: a newly downloaded one can't vouch for itself. A first
 # install has no agent yet — its files are checked against SHA256SUMS only,
 # as they come over HTTPS from GitHub.
-SIG_NOTE=""
+SIG_NOTE="" SIG_VERIFIED=0
 verify_sums() {
     if [ ! -x "$R$P_BIN" ]; then
         SIG_NOTE="подпись релиза проверит уже установленный агент при следующих обновлениях"
@@ -252,7 +259,7 @@ verify_sums() {
     curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$TMP/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig" 2>/dev/null || rm -f "$TMP/SHA256SUMS.sig"
     out=$("$R$P_BIN" -verify "$TMP/SHA256SUMS" 2>&1)
     case $? in
-    0) SIG_NOTE="подпись релиза ✓ ${out##* }" ;;
+    0) SIG_VERIFIED=1; SIG_NOTE="подпись релиза ✓ ${out##* }" ;;
     2) SIG_NOTE="установленный агент старше проверки подписей — сверяю хеши; со следующего обновления подпись обязательна" ;;
     *) die "SHA256SUMS релиза не подписан ключом GP Horizon ($out) — файлы не от проекта; ставить не буду" ;;
     esac
@@ -442,6 +449,13 @@ keep_prev() {
     else
         : > "$R$P_PREV/no-warp-awg-device" || return 1
     fi
+    if scout_target_ok; then
+        if [ -f "$R$P_SCOUT" ]; then
+            cp -p "$R$P_SCOUT" "$R$P_PREV/warpscout" || return 1
+        else
+            : >"$R$P_PREV/no-warpscout" || return 1
+        fi
+    fi
     [ -d "$R$P_WEB" ] && cp -R "$R$P_WEB" "$R$P_PREV/web"
     return 0
 }
@@ -475,6 +489,9 @@ AGENT_ENV="-u NUXK_BASE_URL -u NUXK_VERSION -u NUXK_REPO -u NUXK_SELF_UPDATED -u
 # answers. The engines run on their own meanwhile: only the panel blinks.
 rollback() {
     [ -x "$R$P_PREV/nuxk-core" ] || return 1
+    if [ -f "$R$P_PREV/warpscout" ]; then
+        stage_scout "$R$P_PREV/warpscout" || return 1
+    fi
     "$R$P_INIT" stop >/dev/null 2>&1
     dns_detach
     cp -f "$R$P_PREV/nuxk-core" "$R$P_BIN" && chmod 755 "$R$P_BIN" || return 1
@@ -485,6 +502,11 @@ rollback() {
         cp -p "$R$P_PREV/warp-awg-device" "$R$P_AWG.new" && mv -f "$R$P_AWG.new" "$R$P_AWG" || return 1
     elif [ -f "$R$P_PREV/no-warp-awg-device" ]; then
         rm -f "$R$P_AWG" || return 1
+    fi
+    if [ -f "$R$P_PREV/warpscout" ]; then
+        publish_scout || return 1
+    elif [ -f "$R$P_PREV/no-warpscout" ] && scout_target_ok; then
+        rm -f "$R$P_SCOUT" || return 1
     fi
     [ -d "$R$P_PREV/web" ] && rm -rf "$R$P_WEB" && cp -R "$R$P_PREV/web" "$R$P_WEB"
     # shellcheck disable=SC2086
@@ -550,6 +572,10 @@ do_core() {
             chmod 755 "$R$P_AWG.new" && mv -f "$R$P_AWG.new" "$R$P_AWG" || undo "не записался $P_AWG"
     fi
     rm -rf "$R$P_WEB.new" && cp -R "$TMP/web" "$R$P_WEB.new" && rm -rf "$R$P_WEB" && mv "$R$P_WEB.new" "$R$P_WEB" || undo "веб не записался в $P_WEB"
+    if [ -n "$SCOUT_STAGE" ]; then
+        publish_scout || undo "не записался $P_SCOUT"
+        ok "WARPSCOUT входит в поставку Horizon"
+    fi
     ok "$("$R$P_BIN" -version 2>/dev/null) · веб · адаптер nfqws2$xa · команда nuxk"
     [ -n "$CORE_VER" ] && [ "$CORE_VER" != "$VERSION" ] && note "прежняя версия $CORE_VER — в $P_PREV (вернуть: nuxk rollback)"
     CORE_VER=$VERSION
@@ -811,13 +837,60 @@ finish() {
     printf '  %s✓ GP Horizon %s на роутере%s\n' "$G$B" "$VERSION" "$N"
     printf '    %sПанель%s   http://%s\n' "$B" "$N" "${listen:-${LAN_IP:-роутер}:4141}"
     printf '    %sВход%s     root и пароль Entware (как для SSH)\n' "$B" "$N"
-    printf '    %sКоманды%s  nuxk · nuxk update · nuxk rollback · nuxk warp · nuxk vless · nuxk dns · nuxk uninstall\n' "$B" "$N"
+    printf '    %sКоманды%s  nuxk · nuxk update · nuxk rollback · nuxk warp · nuxk awg · nuxk vless · nuxk dns · nuxk uninstall\n' "$B" "$N"
     [ "$(conf_get PLANE_APPLY)" = 1 ] || note "Маршрутизация списков выключена (режим плана), пока в $P_CONF не поставить PLANE_APPLY=\"1\"."
     note "Есть Raspberry Pi? Полная версия (история, подбор стратегий): nuxk-full.sh — см. README."
     # what was skipped is said last — and to the panel, next to «done»
     [ -n "$SKIPPED" ] && warn "$SKIPPED — повторить: nuxk vless"
+    [ -n "$BUNDLED_SKIPPED" ] && warn "$BUNDLED_SKIPPED"
     printf '\n'
-    report done "${DONE_MSG:-GP Horizon $VERSION работает}${SKIPPED:+ · $SKIPPED}"
+    report done "${DONE_MSG:-GP Horizon $VERSION работает}${SKIPPED:+ · $SKIPPED}${BUNDLED_SKIPPED:+ · $BUNDLED_SKIPPED}"
+}
+
+plan_bundled() {
+    want_awg="" want_scout="" SCOUT_REPLACE=""
+    if in_release "nuxk-awg-$ARCH.tar.gz" && ! awg_ready; then
+        row do "AmneziaWG" "в составе Horizon"
+        want_awg=1
+    fi
+    if in_release "warpscout-$ARCH"; then
+        if ! scout_ready; then
+            row do "WARPSCOUT" "в составе Horizon"
+            want_scout=1
+        elif [ -n "$want_core" ]; then
+            row do "WARPSCOUT" "в составе Horizon"
+            SCOUT_REPLACE="warpscout-$ARCH"
+        fi
+    fi
+}
+
+install_bundled() ( # the optional attempt owns its staging and cleanup
+    NUXK_STATUS="" NUXK_OLD_TMP=""
+    trap cleanup EXIT
+    trap 'exit 1' INT TERM
+    parent_tmp=$TMP
+    TMP=$(mktemp -d "$parent_tmp/component.XXXXXX") || die "$2: не создан временный каталог"
+    cp "$parent_tmp/SHA256SUMS" "$TMP/SHA256SUMS" || die "$2: не удалось подготовить SHA256SUMS"
+    # On first install the core was bootstrapped as usual. Use its release
+    # verifier before installing any optional executable from the manifest.
+    if [ "$SIG_VERIFIED" != 1 ]; then
+        verify_sums
+        [ "$SIG_VERIFIED" != 1 ] || note "$SIG_NOTE"
+    fi
+    case "$1" in
+        awg) install_awg ;;
+        scout) install_scout ;;
+    esac
+)
+
+add_bundled() {
+    step "$2"
+    report running "Проверяю пакет $2"
+    if install_bundled "$1" "$2"; then
+        ok "$2 входит в поставку Horizon"
+    else
+        BUNDLED_SKIPPED="${BUNDLED_SKIPPED:+$BUNDLED_SKIPPED · }$2 не установлен — повторить: nuxk $1 --yes"
+    fi
 }
 
 mode_install() {
@@ -833,6 +906,7 @@ mode_install() {
     if [ -z "$CORE_VER" ]; then row do "nuxk-core $VERSION" "агент, веб, адаптер nfqws2"; want_core=1
     elif [ "$CORE_VER" != "$VERSION" ]; then row do "nuxk-core" "$CORE_VER → $VERSION"; want_core=1
     else row ok "nuxk-core" "уже $VERSION"; fi
+    plan_bundled
     if [ "$USQUE_READY" = 1 ]; then row ok "WARP (usque)" "установлен${USQUE_IFACE:+ · $USQUE_IFACE}"
     elif in_release "usque-keenetic-$ARCH.ipk"; then row opt "WARP (usque)" "по желанию"
     else row skip "WARP (usque)" "нет сборки для $ARCH"; fi
@@ -855,7 +929,7 @@ mode_install() {
         want_xray=""
     fi
 
-    [ -n "$want_deps$want_nfq$want_core$want_usque$want_xray$want_conf" ] || {
+    [ -n "$want_deps$want_nfq$want_core$want_usque$want_xray$want_conf$want_awg$want_scout" ] || {
         ok "всё уже стоит — перезапускаю и проверяю"
         # a router set up before this installer has no `nuxk` command yet
         if [ ! -x "$R$P_SELF" ]; then
@@ -877,10 +951,11 @@ mode_install() {
     [ -n "$want_usque" ] && files="$files usque-keenetic-$ARCH.ipk"
     [ -n "$want_xray" ] && files="$files S52xray-nuxk"
     # shellcheck disable=SC2086
-    prefetch $files
+    prefetch $files $SCOUT_REPLACE
+    [ -z "$SCOUT_REPLACE" ] || prepare_scout "$TMP/$SCOUT_REPLACE"
 
     STEPS=1
-    for w in "$want_deps" "$want_nfq" "$want_core" "$want_usque" "$want_xray" "$want_conf"; do [ -n "$w" ] && STEPS=$((STEPS + 1)); done
+    for w in "$want_deps" "$want_nfq" "$want_core" "$want_usque" "$want_xray" "$want_conf" "$want_awg" "$want_scout"; do [ -n "$w" ] && STEPS=$((STEPS + 1)); done
     [ -n "$want_deps" ] && do_deps
     [ -n "$want_nfq" ] && do_nfqws2
     [ -n "$want_core" ] && do_core
@@ -888,6 +963,8 @@ mode_install() {
     [ -n "$want_xray" ] && XRAY_SOFT=1 && { do_xray || :; }
     [ -n "$want_conf" ] && do_config
     do_start
+    [ -z "$want_awg" ] || add_bundled awg AmneziaWG
+    [ -z "$want_scout" ] || add_bundled scout WARPSCOUT
     finish
 }
 
@@ -910,8 +987,13 @@ mode_update() {
     [ -n "$SMARTDNS_VER" ] && [ "$SMARTDNS_VER" != "$SMARTDNS_VERSION" ] && smartdns_ok && want_s=1 && STEPS=$((STEPS + 1))
     printf '\n'
     row do "nuxk-core" "$CORE_VER → $VERSION"
-    # shellcheck disable=SC2046
-    prefetch $(core_files)
+    want_core=1
+    plan_bundled
+    [ -z "$want_awg" ] || STEPS=$((STEPS + 1))
+    [ -z "$want_scout" ] || STEPS=$((STEPS + 1))
+    # shellcheck disable=SC2046,SC2086
+    prefetch $(core_files) $SCOUT_REPLACE
+    [ -z "$SCOUT_REPLACE" ] || prepare_scout "$TMP/$SCOUT_REPLACE"
     do_core
     if [ -n "$want_x" ]; then
         report running "Обновляю xray до $XRAY_VERSION"
@@ -923,6 +1005,8 @@ mode_update() {
         do_smartdns
     fi
     do_start
+    [ -z "$want_awg" ] || add_bundled awg AmneziaWG
+    [ -z "$want_scout" ] || add_bundled scout WARPSCOUT
     finish
 }
 
@@ -931,7 +1015,7 @@ mode_rollback() {
     [ -x "$R$P_PREV/nuxk-core" ] || die "прежней версии нет ($P_PREV) — откатывать не на что"
     pv=$(prev_ver)
     printf '\n'
-    row do "nuxk-core" "${CORE_VER:-?} → $pv · агент, веб, адаптер nfqws2"
+    row do "nuxk-core" "${CORE_VER:-?} → $pv · агент, веб, адаптер nfqws2, WARPSCOUT"
     note "движки и списки не трогаются; команда nuxk остаётся новой"
     confirm "Вернуть nuxk $pv?" || die "отменено"
     STEPS=1
@@ -983,6 +1067,136 @@ mode_add() { # add nfqws2|warp|vless|dns
     esac
     do_start
     finish
+}
+
+awg_ready() {
+    [ ! -L "$R$P_AWG_BUNDLE" ] || return 1
+    for executable in amneziawg-go awg; do
+        member="$R$P_AWG_BUNDLE/$executable"
+        [ -f "$member" ] && [ -x "$member" ] && [ ! -L "$member" ] || return 1
+    done
+    marker="$R$P_AWG_BUNDLE/.release"
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ -s "$marker" ]
+}
+
+install_awg() {
+    [ "$ENTWARE" = 1 ] || die "AmneziaWG: нет opkg"
+    [ -n "$ARCH" ] || die "AmneziaWG: не поддерживается архитектура $ARCH_RAW"
+    [ "$SIG_VERIFIED" = 1 ] || die "AmneziaWG: нужна проверенная подпись релиза Horizon"
+    [ -x "$R$P_AWG" ] || die "AmneziaWG: нет драйвера $P_AWG"
+    [ -c "$R/dev/net/tun" ] || die "AmneziaWG: недоступно устройство /dev/net/tun"
+    have iptables && have ipset || die "AmneziaWG: нужны iptables и ipset"
+    ip link show dev awg0 >/dev/null 2>&1 && die "AmneziaWG: awg0 занят; текущий туннель не изменён"
+
+    asset="nuxk-awg-$ARCH.tar.gz"
+    in_release "$asset" || die "AmneziaWG: в релизе нет сборки для $ARCH"
+    [ "$MODE" != awg ] || confirm "Установить AmneziaWG из Horizon $VERSION? Текущий транспорт WARP продолжит работу." || die "отменено"
+    report running "Проверяю пакет AmneziaWG"
+    prefetch "$asset"
+
+    # Only the two named regular files are accepted. Stream their bytes to
+    # our own files so the archive cannot choose destination paths or modes.
+    LC_ALL=C tar -tzf "$TMP/$asset" >"$TMP/awg-names" &&
+        [ "$(LC_ALL=C sort "$TMP/awg-names")" = "$(printf 'amneziawg-go\nawg')" ] &&
+        LC_ALL=C tar -tvzf "$TMP/$asset" >"$TMP/awg-members" &&
+        awk 'substr($0, 1, 1) != "-" {bad = 1} END {exit (bad || NR != 2)}' "$TMP/awg-members" ||
+        die "AmneziaWG: недопустимый состав архива"
+
+    dest="$R$P_AWG_BUNDLE"
+    parent=$(dirname "$dest")
+    mkdir -p "$parent" "$R/tmp" || die "AmneziaWG: нет доступа к каталогам установки"
+    lock="$R/tmp/nuxk-awg-install.lock"
+    mkdir -m 700 "$lock" 2>/dev/null || die "AmneziaWG: уже выполняется установка"
+    AWG_LOCK=$lock
+    awg_ready && return 0
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] ||
+        die "AmneziaWG: $P_AWG_BUNDLE уже существует, сохранил прежние файлы"
+    AWG_STAGE=$(mktemp -d "$parent/.amneziawg.XXXXXX") || die "AmneziaWG: не создан временный каталог"
+    for executable in amneziawg-go awg; do
+        LC_ALL=C tar -xzOf "$TMP/$asset" "$executable" >"$AWG_STAGE/$executable" &&
+            chmod 755 "$AWG_STAGE/$executable" &&
+            "$AWG_STAGE/$executable" --version >/dev/null 2>&1 ||
+            die "AmneziaWG: $executable не запускается на $ARCH_RAW"
+    done
+    if [ -z "$(pkg_ver ip-full)" ]; then
+        report running "Устанавливаю ip-full для AmneziaWG"
+        run 'opkg update >/dev/null && opkg install ip-full' || die "AmneziaWG: не установился ip-full"
+        hash -r
+    fi
+    case "$(ip -V 2>/dev/null)" in
+        *iproute2*) ;;
+        *) die "AmneziaWG: нужен ip из Entware ip-full" ;;
+    esac
+    ip link show dev awg0 >/dev/null 2>&1 && die "AmneziaWG: awg0 занят; текущий туннель не изменён"
+    [ "$("$R$P_BIN" -version 2>/dev/null | awk 'NR == 1 {print $2}')" = "$VERSION" ] ||
+        die "AmneziaWG: версия Horizon изменилась во время установки; повторите команду"
+    printf '%s\n' "$VERSION" >"$AWG_STAGE/.release" &&
+        chmod 755 "$AWG_STAGE" &&
+        [ ! -e "$dest" ] && [ ! -L "$dest" ] &&
+        mv "$AWG_STAGE" "$dest" || die "AmneziaWG: пакет не размещён в $P_AWG_BUNDLE"
+    AWG_STAGE=""
+}
+
+mode_awg() {
+    trap 'exit 1' INT TERM
+    survey
+    install_awg
+    already "AmneziaWG установлен. Текущий транспорт WARP не изменён."
+}
+
+scout_ready() {
+    [ ! -L "$R$P_SCOUT" ] && [ -f "$R$P_SCOUT" ] && [ -x "$R$P_SCOUT" ]
+}
+
+scout_target_ok() {
+    [ ! -L "$R$P_SCOUT" ] && { [ ! -e "$R$P_SCOUT" ] || [ -f "$R$P_SCOUT" ]; }
+}
+
+scout_check_binary() {
+    chmod 755 "$1" && scout_version=$("$1" version 2>/dev/null) && [ -n "$scout_version" ] ||
+        die "WARPSCOUT не запускается на $ARCH_RAW"
+}
+
+stage_scout() {
+    scout_target_ok && mkdir -p "$(dirname "$R$P_SCOUT")" || return 1
+    [ -z "$SCOUT_STAGE" ] || rm -f "$SCOUT_STAGE" || return 1
+    SCOUT_STAGE=$(mktemp "$R$P_SCOUT.XXXXXX") || return 1
+    cp "$1" "$SCOUT_STAGE" && chmod 755 "$SCOUT_STAGE"
+}
+
+publish_scout() {
+    scout_target_ok && mv -f "$SCOUT_STAGE" "$R$P_SCOUT" || return 1
+    SCOUT_STAGE=""
+}
+
+prepare_scout() {
+    scout_check_binary "$1"
+    stage_scout "$1" || die "WARPSCOUT: не удалось подготовить $P_SCOUT"
+}
+
+install_scout() {
+    [ -n "$ARCH" ] || die "WARPSCOUT: не поддерживается архитектура $ARCH_RAW"
+    [ "$SIG_VERIFIED" = 1 ] || die "WARPSCOUT: нужна проверенная подпись релиза Horizon"
+    asset="warpscout-$ARCH"
+    in_release "$asset" || die "WARPSCOUT: в релизе нет сборки для $ARCH"
+    [ "$MODE" != scout ] || confirm "Установить WARPSCOUT из Horizon $VERSION?" || die "отменено"
+    report running "Проверяю пакет WARPSCOUT"
+    prefetch "$asset"
+    prepare_scout "$TMP/$asset"
+    [ "$("$R$P_BIN" -version 2>/dev/null | awk 'NR == 1 {print $2}')" = "$VERSION" ] ||
+        die "WARPSCOUT: версия Horizon изменилась во время установки"
+    dest="$R$P_SCOUT"
+    # The staging file shares the target filesystem. A hard link installs it
+    # atomically without overwriting a binary placed by another attempt.
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] && ln "$SCOUT_STAGE" "$dest" ||
+        die "WARPSCOUT: не удалось разместить бинарник; существующие файлы сохранены"
+}
+
+mode_scout() {
+    trap 'exit 1' INT TERM
+    survey
+    install_scout
+    already "WARPSCOUT установлен. Текущий транспорт WARP не изменён."
 }
 
 # already MESSAGE — nothing to add: said here and to the panel
@@ -1045,6 +1259,7 @@ mode_uninstall() {
         rm -rf "$R$P_SMARTDNS" "$R$P_SMARTDNS_INIT" "$R$P_SMARTDNS_DIR" "$R/tmp/smartdns-nuxk"
     fi
     rm -rf "$R$P_BIN" "$R$P_BIN.prev" "$R$P_PREV" "$R$P_INIT" "$R$P_WEB" "$R$P_LOG"* "$R/opt/var/log/nuxk-core.crash"
+    scout_target_ok && rm -f "$R$P_SCOUT"
     ok "агент, веб, SmartDNS и объекты nuxk-* убраны; конфиг и списки — /opt/etc/nuxk.removed"
     say "Keenetic мог сохранить объекты nuxk-* и DNS nuxk в свою конфигурацию — они уйдут оттуда при следующем сохранении настроек (любое изменение в веб-интерфейсе) или командой: ndmc -c \"system configuration save\""
     if [ "$XRAY_READY" = 1 ]; then
@@ -1085,18 +1300,18 @@ self_update() {
 # --- main ------------------------------------------------------------------------------
 
 MODE=""
-WITH_WARP="" WITH_VLESS="" XRAY_SOFT="" SKIPPED=""
+WITH_WARP="" WITH_VLESS="" XRAY_SOFT="" SKIPPED="" BUNDLED_SKIPPED=""
 for a in "$@"; do
     case "$a" in
     --yes | -y) YES=1 ;;
     --with-warp) WITH_WARP=1 ;;
     --with-vless) WITH_VLESS=1 ;;
-    install | update | rollback | nfqws2 | warp | vless | dns | status | uninstall) MODE=$a ;;
+    install | update | rollback | nfqws2 | warp | awg | scout | vless | dns | status | uninstall) MODE=$a ;;
     -h | --help)
-        sed -n '2,27p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+        sed -n '2,28p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
         exit 0
         ;;
-    *) die "не понимаю «$a»: nuxk [install|update|rollback|nfqws2|warp|vless|dns|status|uninstall] [--yes]" ;;
+    *) die "не понимаю «$a»: nuxk [install|update|rollback|nfqws2|warp|awg|scout|vless|dns|status|uninstall] [--yes]" ;;
     esac
 done
 # the downloaded script installs; the installed command shows the state
@@ -1129,7 +1344,17 @@ if [ "$MODE" = update ] && [ -z "${NUXK_SELF_UPDATED:-}" ]; then
     self_update
 fi
 
-[ -n "${NUXK_VERSION:-}" ] && VERSION=${NUXK_VERSION#v}
+if [ "$MODE" = awg ] || [ "$MODE" = scout ]; then
+    CORE_VER=$("$R$P_BIN" -version 2>/dev/null | awk 'NR == 1 {print $2}')
+    case "$CORE_VER" in ''|*[!0-9A-Za-z._-]*) die "Не удалось определить версию установленного Horizon" ;; esac
+    [ -z "${NUXK_VERSION:-}" ] || [ "${NUXK_VERSION#v}" = "$CORE_VER" ] ||
+        die "версия пакета должна совпадать с установленным Horizon $CORE_VER"
+    VERSION=$CORE_VER
+    if [ "$MODE" = awg ] && awg_ready; then already "AmneziaWG уже установлен"; exit 0; fi
+    if [ "$MODE" = scout ] && scout_ready; then already "WARPSCOUT уже установлен"; exit 0; fi
+elif [ -n "${NUXK_VERSION:-}" ]; then
+    VERSION=${NUXK_VERSION#v}
+fi
 BASE=$(base_url)
 get "$BASE/SHA256SUMS" "$TMP/SHA256SUMS"
 verify_sums
@@ -1141,5 +1366,7 @@ case "$MODE" in
 install) mode_install ;;
 update) mode_update ;;
 nfqws2 | warp | vless | dns) mode_add "$MODE" ;;
+awg) mode_awg ;;
+scout) mode_scout ;;
 uninstall) mode_uninstall ;;
 esac

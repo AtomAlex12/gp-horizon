@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { status, node, setup, startPolling } from './lib/status.svelte';
   import type { EngineKind } from './lib/api';
   import Icon from './lib/Icon.svelte';
@@ -14,7 +15,6 @@
   import Soon from './lib/views/Soon.svelte';
   import Login from './lib/views/Login.svelte';
   import Setup from './lib/views/Setup.svelte';
-  import Plugins from './lib/views/Plugins.svelte';
   import Runs from './lib/views/Runs.svelte';
   import Results from './lib/views/Results.svelte';
   import Strategies from './lib/views/Strategies.svelte';
@@ -41,7 +41,6 @@
     usque: { label: 'WARP', icon: 'usque' },
     xray: { label: 'xray (VLESS)', icon: 'xray' },
     logs: { label: 'Логи', icon: 'logs' },
-    plugins: { label: 'Плагины', icon: 'plugins' },
     system: { label: 'Система', icon: 'system' },
   };
   // The plugin host and GP's strategy search live in nuxk-controller on the
@@ -49,14 +48,13 @@
   // router has nothing to run them with.
   const GP_TABS = ['runs', 'results', 'strategies', 'gpdata', 'gpservice'];
   const isGpTab = (key: string) => GP_TABS.includes(key);
-  const PI_ONLY = [...GP_TABS, 'plugins'];
-  const shown = (k: string) => !(__LITE__ && PI_ONLY.includes(k));
+  const shown = (k: string) => !(__LITE__ && isGpTab(k));
   const NAV = [
     { title: 'Статус', items: ['dashboard', 'conns', 'devices'] },
     { title: __LITE__ ? 'GP Plane' : 'Инструменты', items: ['runs', 'decisions'] },
     { title: 'Списки и данные', items: ['lists', 'dns'] },
     { title: 'Движки', items: ['nfqws2', 'usque', 'xray'] },
-    { title: 'Управление', items: ['logs', 'plugins', 'system'] },
+    { title: 'Управление', items: ['logs', 'system'] },
   ].map((g) => ({ ...g, items: g.items.filter(shown) }));
   // screens the design has but the agent doesn't feed yet — said plainly
   const SOON: Record<string, string> = {
@@ -67,6 +65,7 @@
   // #lists etc. — a reload keeps the page
   const fromHash = () => {
     const h = location.hash.slice(1);
+    if (!__LITE__ && h === 'plugins') return 'system';
     return TABS[h] && shown(h) ? h : 'dashboard';
   };
   let tab = $state(fromHash());
@@ -83,8 +82,12 @@
     if (location.hash.slice(1) !== t) history.replaceState(null, '', `#${t}`);
     window.scrollTo(0, 0);
   }
-  $effect(() => {
-    const on = () => selectTab(fromHash());
+  onMount(() => {
+    const on = () => {
+      selectTab(fromHash());
+      if (!__LITE__ && location.hash === '#plugins') history.replaceState(null, '', '#system');
+    };
+    on();
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
   });
@@ -182,7 +185,9 @@
           {@const selected = k === 'runs' ? gpActive : tab === k}
           <button class={['nav-item', { active: selected }]} aria-current={selected ? 'page' : undefined} onclick={() => go(k)}>
             <Icon name={TABS[k].icon} />
-            <span>{k === 'runs' ? 'GP Plane' : TABS[k].label}</span>
+            <span>{k === 'runs' ? 'GP Plane' : k === 'usque' && status.data?.engines.some((e) => e.kind === 'usque' && e.running)
+              ? `WARP (${status.data.engines.find((e) => e.kind === 'usque')?.detail?.transport === 'amneziawg' ? 'awg' : 'usque'})`
+              : TABS[k].label}</span>
             {#if e}
               <span class="dot {healthDot(e)} end"></span>
             {:else if k === 'lists' && conflicts}
@@ -211,7 +216,7 @@
           <span class="dot {status.error || (node.agent && !node.agent.reachable) ? 'warn' : 'ok'}" class:pulse={status.live}></span>
           {node.via === 'controller' ? 'контроллер' : 'агент'}
         </span>
-        <span class="muted mono ver">core {status.data.version}</span>
+        <span class="muted mono ver">Horizon {status.data.version}</span>
       {/if}
       {#if updating()}
         <button class="chip acc upd" onclick={() => go('system')}>обновляется…</button>
@@ -238,8 +243,6 @@
           <Decisions />
         {:else if tab === 'logs'}
           <Logs {go} />
-        {:else if !__LITE__ && tab === 'plugins'}
-          <Plugins />
         {:else if tab === 'system'}
           <System {go} />
         {:else if tab === 'dns'}

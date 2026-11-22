@@ -49,8 +49,9 @@ type Config struct {
 	SmartDNSInit                      string // SMARTDNS_INIT; "off" = not offered
 	SmartDNSDir                       string // SMARTDNS_DIR
 	WarpNativeIface, WarpNativeDevice string
-	WarpAWGAddr                       string // WARP_AWG_DNS_ADDR; empty disables the experimental transport
+	WarpAWGAddr                       string // WARP_AWG_DNS_ADDR; defaults to the LAN address on port 53054
 	WarpAWGDriver                     string // WARP_AWG_DRIVER; Entware helper
+	WarpScoutCommand                  string // WARP_SCOUT_COMMAND; absolute path to the CLI
 }
 
 // PlaneConfig drives the routing plane (internal/plane). Off unless PLANE is
@@ -90,10 +91,11 @@ func Defaults() Config {
 			RCI: "http://127.0.0.1:79", V6Deny: true,
 			IfaceWarp: "OpkgTun0", IfaceVless: "OpkgTun1",
 		},
-		UpdateCommand: "/opt/bin/nuxk",
-		SmartDNSInit:  "/opt/etc/init.d/S53smartdns-nuxk",
-		SmartDNSDir:   "/tmp/smartdns-nuxk",
-		WarpAWGDriver: "/opt/libexec/nuxk/warp-awg-device",
+		UpdateCommand:    "/opt/bin/nuxk",
+		SmartDNSInit:     "/opt/etc/init.d/S53smartdns-nuxk",
+		SmartDNSDir:      "/tmp/smartdns-nuxk",
+		WarpAWGDriver:    "/opt/libexec/nuxk/warp-awg-device",
+		WarpScoutCommand: "/opt/libexec/nuxk/warpscout",
 	}
 }
 
@@ -153,6 +155,8 @@ func Load(path string) (Config, error) {
 			cfg.WarpAWGAddr = v
 		case "WARP_AWG_DRIVER":
 			cfg.WarpAWGDriver = v
+		case "WARP_SCOUT_COMMAND":
+			cfg.WarpScoutCommand = v
 		case "INFO_EVERY":
 			cfg.InfoEvery = seconds(v)
 		case "PROBE_EVERY":
@@ -214,6 +218,17 @@ func (c Config) lanHost() string {
 		return ""
 	}
 	return host
+}
+
+// WarpAWGDNSAddr is the dedicated forwarder for domains sent through userspace AWG.
+func (c Config) WarpAWGDNSAddr() string {
+	if c.WarpAWGAddr != "" {
+		return c.WarpAWGAddr
+	}
+	if h := c.lanHost(); h != "" {
+		return net.JoinHostPort(h, "53054")
+	}
+	return ""
 }
 
 // DNSAddr: where the DNS forwarder listens — DNS_LISTEN, or the router's LAN

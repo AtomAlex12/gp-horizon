@@ -487,7 +487,9 @@ func TestProbeOnDemandSurvivesATickInFlight(t *testing.T) {
 	n.onInfo = func() { // the probe on demand lands mid-tick
 		c.mu.Lock()
 		st := c.last[engine.KindNfqws2]
-		st.Probe, st.ProbeAt = newer, time.Now().Unix()+1
+		// Public timestamps have one-second resolution. Publication order must
+		// still be preserved when the two checks share the same timestamp.
+		st.Probe, st.probeOrder = newer, c.observationSerial.Add(1)
 		c.last[engine.KindNfqws2] = st
 		c.mu.Unlock()
 	}

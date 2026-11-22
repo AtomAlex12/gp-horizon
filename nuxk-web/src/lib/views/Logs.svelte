@@ -206,10 +206,10 @@
     (<span class="mono">/opt/var/log/nuxk-core.log</span>) хранит info и выше. «Скачать» сохраняет всё собранное здесь одним
     файлом.
   </p>
-  {#if viaCtl}
+  {#if !__LITE__ && viaCtl}
     <p class="hint">
       Почему завершился прогон подбора — в <button class="linkbtn" onclick={() => go('results')}>«Результатах»</button>
-      (раскройте строку прогона), прошлый вывод GP — в <button class="linkbtn" onclick={() => go('plugins')}>«Плагинах»</button>.
+      (раскройте строку прогона), журнал работы GP Plane — в разделе <button class="linkbtn" onclick={() => go('system')}>«Система»</button>.
     </p>
   {/if}
 </section>

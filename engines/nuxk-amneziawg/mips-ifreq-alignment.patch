@@ -1,0 +1,37 @@
+--- upstream/tun/tun_linux.go
++++ diagnostic-only/tun/tun_linux.go
+@@ -9,6 +9,7 @@
+  */
+ 
+ import (
++	"encoding/binary"
+ 	"errors"
+ 	"fmt"
+ 	"os"
+@@ -225,7 +226,7 @@
+ 		return 0, errno
+ 	}
+ 
+-	return *(*int32)(unsafe.Pointer(&ifr[unix.IFNAMSIZ])), nil
++	return int32(binary.NativeEndian.Uint32(ifr[unix.IFNAMSIZ:])), nil
+ }
+ 
+ func (tun *NativeTun) setMTU(n int) error {
+@@ -249,7 +250,7 @@
+ 	// do ioctl call
+ 	var ifr [ifReqSize]byte
+ 	copy(ifr[:], name)
+-	*(*uint32)(unsafe.Pointer(&ifr[unix.IFNAMSIZ])) = uint32(n)
++	binary.NativeEndian.PutUint32(ifr[unix.IFNAMSIZ:], uint32(n))
+ 	_, _, errno := unix.Syscall(
+ 		unix.SYS_IOCTL,
+ 		uintptr(fd),
+@@ -296,7 +297,7 @@
+ 		return 0, fmt.Errorf("failed to get MTU of TUN device: %w", errno)
+ 	}
+ 
+-	return int(*(*int32)(unsafe.Pointer(&ifr[unix.IFNAMSIZ]))), nil
++	return int(int32(binary.NativeEndian.Uint32(ifr[unix.IFNAMSIZ:]))), nil
+ }
+ 
+ func (tun *NativeTun) Name() (string, error) {

@@ -16,7 +16,7 @@ VERSION := $(shell tr -d ' \n\r' < VERSION)
 COMMIT  := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shell git diff --quiet 2>/dev/null || echo -dirty)
 OUT     := dist/nuxk-horizon-$(VERSION)
 
-.PHONY: version version-check check core-check web-check install-check controller-check release sums proto pi dev clean
+.PHONY: version version-check check core-check web-check install-check controller-check release awg-release scout-release sums proto pi dev clean
 
 version:
 	@echo $(VERSION)
@@ -34,6 +34,7 @@ web-check:
 install-check:
 	sh -n engines/nuxk-amneziawg/warp-awg-device
 	sh engines/nuxk-amneziawg/shim_test.sh
+	python3 engines/nuxk-amneziawg/package_test.py
 	sh engines/nuxk-nfqws2/shim_test.sh
 	sh engines/nuxk-xray/shim_test.sh
 	sh engines/nuxk-smartdns/shim_test.sh
@@ -52,6 +53,8 @@ release: version-check
 	# router files next to the agent: its init script and the engine adapters
 	cp nuxk-core/fs/opt/etc/init.d/S99nuxk-core engines/nuxk-nfqws2/S51nfqws2-nuxk engines/nuxk-xray/S52xray-nuxk engines/nuxk-smartdns/S53smartdns-nuxk $(OUT)/
 	cp engines/nuxk-amneziawg/warp-awg-device $(OUT)/
+	$(MAKE) awg-release
+	$(MAKE) scout-release
 	# the installers, stamped with this release (they download from it)
 	for s in nuxk-lite nuxk-full; do \
 	  sed 's/^VERSION="@VERSION@"/VERSION="$(VERSION)"/' install/$$s.sh > $(OUT)/$$s.sh || exit 1; \
@@ -73,6 +76,12 @@ release: version-check
 	printf 'version %s\ncommit %s\n' '$(VERSION)' '$(COMMIT)' > $(OUT)/BUILD
 	$(MAKE) sums
 	@ls -lh $(OUT) dist/nuxk-horizon-$(VERSION).tar.gz
+
+awg-release:
+	sh engines/nuxk-amneziawg/build-release.sh "$(OUT)"
+
+scout-release:
+	sh engines/nuxk-warpscout/build-release.sh "$(OUT)"
 
 # SHA256SUMS over the release's files, and its tarball. release.yml runs it
 # again after adding the controller image's digest (controller-image), then

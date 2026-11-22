@@ -14,10 +14,10 @@ import (
 )
 
 func (d Deps) handleWarpTransport(w http.ResponseWriter, _ *http.Request) {
-	status := warp.Status{Transport: plane.WarpUSQUE}
+	status := warp.Status{Transport: plane.WarpUSQUE, UnavailableReason: "для переключения WARP установите USQUE"}
 	configured := false
 	if d.Warp != nil {
-		status = d.Warp.Status()
+		status = d.Warp.ProfileStatus()
 		configured = d.Warp.ProfileConfigured()
 	}
 	installed := status.NativeInterface != "" || amneziawg.Installed()
@@ -63,7 +63,7 @@ func (d Deps) handleSetWarpTransport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if d.Warp == nil || d.Plane == nil {
-		writeErr(w, http.StatusConflict, "warp_unavailable", "AmneziaWG не настроен на роутере")
+		writeErr(w, http.StatusConflict, "warp_unavailable", "для переключения WARP нужны USQUE и маршрутизация Keenetic")
 		return
 	}
 	life := d.Life

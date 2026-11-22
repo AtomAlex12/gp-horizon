@@ -1,12 +1,40 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"nuxk.dev/horizon/core/internal/config"
 	"nuxk.dev/horizon/core/internal/core"
 	"nuxk.dev/horizon/core/internal/engine"
 )
+
+func TestScoutComponentAvailabilityFollowsConfiguredSymlink(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.StateDir = t.TempDir()
+	target := filepath.Join(cfg.StateDir, "warpscout-executable")
+	if err := os.WriteFile(target, []byte("availability fixture"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.WarpScoutCommand = filepath.Join(cfg.StateDir, "warpscout")
+	if err := os.Symlink(target, cfg.WarpScoutCommand); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("cannot create a symlink: %v", err)
+		}
+		t.Fatal(err)
+	}
+	if got := presence("scout", core.Snapshot{}, nil, nil, cfg); !got.Installed || got.Cannot != "" {
+		t.Errorf("working Scout path: %+v", got)
+	}
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	if got := presence("scout", core.Snapshot{}, nil, nil, cfg); got.Installed || got.Cannot == "" {
+		t.Errorf("dangling Scout path: %+v", got)
+	}
+}
 
 // DNS goes through WARP only while its tunnel is connected: bound to a WARP
 // still connecting, SmartDNS waited out every question (the router after a

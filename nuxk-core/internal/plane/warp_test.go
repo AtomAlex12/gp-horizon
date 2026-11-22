@@ -21,6 +21,9 @@ func (b *warpTestBackend) Apply(_ context.Context, op Op) error {
 	if b.writeErr != nil {
 		return b.writeErr
 	}
+	if op.Kind == OpEnsureV6Deny && len(op.Groups) == 0 {
+		return nil
+	}
 	if op.Group != warpGroup || op.Interface == AWGDevice {
 		return errors.New("unexpected RCI write")
 	}
@@ -113,6 +116,37 @@ func TestWarpSwitchRejectsRCIWriteBeforeStoppingUSQUE(t *testing.T) {
 	}
 }
 
+func TestReplacingAWGProfileRebindsRouteBeforeCompleting(t *testing.T) {
+	ctx := context.Background()
+	b := &warpTestBackend{obs: Observed{Groups: map[string][]string{warpGroup: {"example.org"}}}}
+	m := NewManager(b, &jsonStore{}, Config{Apply: true, Ifaces: map[Mode]string{ModeWarp: "OpkgTun0"}})
+	routes := &warpTestRoutes{}
+	m.AWG = routes
+	want := []List{{Name: "WARP", Mode: ModeWarp, Domains: []string{"example.org"}}}
+	if err := m.Store.SaveJSON(stateName, Desired{WarpTransport: WarpAWG, Lists: want}); err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	err := m.ReplaceWarpProfile(ctx, WarpAWG, AWGDevice,
+		func(prepare, bind, restore func(context.Context) error, commit func() error) error {
+			if err := prepare(ctx); err != nil {
+				return err
+			}
+			if err := bind(ctx); err != nil {
+				return err
+			}
+			writes++
+			if !reflect.DeepEqual(routes.domains, []string{"example.org"}) {
+				t.Fatalf("route not rebound: %v", routes.domains)
+			}
+			routes.domains = nil
+			return restore(ctx)
+		})
+	if err != nil || writes != 1 || !reflect.DeepEqual(routes.domains, []string{"example.org"}) {
+		t.Fatalf("route not restored during profile rollback: %v, writes %d, %v", routes.domains, writes, err)
+	}
+}
+
 func TestWarpSwitchRefusesUnverifiedBlockPolicy(t *testing.T) {
 	ctx := context.Background()
 	m := NewManager(&warpTestBackend{}, &jsonStore{}, Config{Apply: true, Ifaces: map[Mode]string{ModeWarp: "OpkgTun0"}})
@@ -196,5 +230,35 @@ func TestNativeWarpSwitchKeepsSingleFirmwareGroup(t *testing.T) {
 	d, err = m.Desired()
 	if err != nil || d.WarpNativeIface != "" || len(b.obs.Routes) != 1 || b.obs.Routes[0].Interface != "OpkgTun0" {
 		t.Fatalf("desired=%+v routes=%+v err=%v", d, b.obs.Routes, err)
+	}
+}
+
+func TestNativeWarpBootRejectsForeignRouting(t *testing.T) {
+	b := &warpTestBackend{obs: Observed{Routes: []Route{
+		{Group: "domain-list0", Interface: "wireguard0"},
+	}}}
+	m := NewManager(b, &jsonStore{}, Config{Apply: true, WarpNativeIface: "Wireguard0",
+		Ifaces: map[Mode]string{ModeWarp: "OpkgTun0", ModeVless: "OpkgTun1"}})
+	if err := m.CheckNativeWarpOwnership(context.Background()); err == nil {
+		t.Fatal("accepted native WireGuard owned by another Keenetic list")
+	}
+	b.obs.Routes = []Route{{Group: warpGroup, Interface: "Wireguard0"}}
+	if err := m.CheckNativeWarpOwnership(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReconcileCleansInactiveEntwareRoutingWithNativeSelected(t *testing.T) {
+	b := &warpTestBackend{obs: Observed{Interfaces: map[string]bool{"Wireguard0": true}}}
+	store := &jsonStore{}
+	if err := store.SaveJSON(stateName, Desired{WarpTransport: WarpAWG, WarpNativeIface: "Wireguard0"}); err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(b, store, Config{Apply: true, WarpNativeIface: "Wireguard0"})
+	calls := 0
+	m.CleanupInactiveAWG = func(context.Context) error { calls++; return nil }
+	m.Reconcile(context.Background())
+	if calls != 1 || m.Status().LastError != "" {
+		t.Fatalf("cleanup calls=%d, status=%+v", calls, m.Status())
 	}
 }

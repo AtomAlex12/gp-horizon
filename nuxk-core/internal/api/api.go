@@ -25,6 +25,7 @@ import (
 	"nuxk.dev/horizon/core/internal/plane/keenetic"
 	"nuxk.dev/horizon/core/internal/suggest"
 	"nuxk.dev/horizon/core/internal/update"
+	"nuxk.dev/horizon/core/internal/warpscout"
 )
 
 type Deps struct {
@@ -45,6 +46,7 @@ type Deps struct {
 	Update   *update.Updater  // /update: new releases, the router updated from the panel; nil = off
 	DNS      *dns.Service     // /dns: protected DNS through the tunnels; nil = off
 	Warp     *warp.Mux
+	Scout    *warpscout.Service
 	Life     context.Context
 }
 
@@ -78,6 +80,13 @@ var Routes = []Route{
 	{"GET /api/v1/warp/transport", false, func(d Deps) http.HandlerFunc { return d.handleWarpTransport }},
 	{"PUT /api/v1/warp/transport", false, func(d Deps) http.HandlerFunc { return d.handleSetWarpTransport }},
 	{"PUT /api/v1/warp/profile", false, func(d Deps) http.HandlerFunc { return d.handleSetWarpProfile }},
+	{"GET /api/v1/warp/scout", false, func(d Deps) http.HandlerFunc { return d.handleScout }},
+	{"POST /api/v1/warp/scout/register", false, func(d Deps) http.HandlerFunc { return d.handleScoutRegister }},
+	{"POST /api/v1/warp/scout/preview", false, func(d Deps) http.HandlerFunc { return d.handleScoutPreview }},
+	{"POST /api/v1/warp/scout/scan", false, func(d Deps) http.HandlerFunc { return d.handleScoutStart }},
+	{"DELETE /api/v1/warp/scout/scan", false, func(d Deps) http.HandlerFunc { return d.handleScoutStop }},
+	{"POST /api/v1/warp/scout/profiles", false, func(d Deps) http.HandlerFunc { return d.handleScoutSave }},
+	{"POST /api/v1/warp/scout/profiles/{id}/apply", false, func(d Deps) http.HandlerFunc { return d.handleScoutApply }},
 	{"GET /api/v1/engines/{kind}", false, func(d Deps) http.HandlerFunc { return d.handleEngine }},
 	{"POST /api/v1/engines/{kind}/{action}", false, func(d Deps) http.HandlerFunc { return d.handleEngineAction }},
 	{"PUT /api/v1/engines/{kind}/config", false, func(d Deps) http.HandlerFunc { return d.handleEngineConfig }},

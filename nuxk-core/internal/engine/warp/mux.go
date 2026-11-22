@@ -3,7 +3,11 @@ package warp
 import (
 	"context"
 	"errors"
+	"log/slog"
+	"maps"
+	"strconv"
 	"sync"
+	"time"
 
 	"nuxk.dev/horizon/core/internal/engine"
 	"nuxk.dev/horizon/core/internal/plane"
@@ -13,14 +17,28 @@ var ErrTransport = errors.New("неизвестный транспорт WARP")
 var ErrProfileBusy = errors.New("для замены профиля дождитесь конца операции и выберите USQUE")
 var ErrProfileUnavailable = errors.New("импорт профиля AmneziaWG недоступен на этом узле")
 
+// GenerationKey binds probes to the selected transport and its current run,
+// including native interfaces for which KeeneticOS does not report uptime.
+const GenerationKey = "warp_generation"
+
 type Status struct {
-	Transport         string `json:"transport"`
-	Available         bool   `json:"available"`
-	Pending           bool   `json:"pending"`
-	Error             string `json:"error,omitempty"`
-	AWGInstalled      *bool  `json:"awg_installed,omitempty"`
-	NativeInterface   string `json:"native_interface,omitempty"`
-	ProfileConfigured *bool  `json:"profile_configured,omitempty"`
+	Transport         string                  `json:"transport"`
+	Available         bool                    `json:"available"`
+	UnavailableReason string                  `json:"unavailable_reason,omitempty"`
+	Pending           bool                    `json:"pending"`
+	Error             string                  `json:"error,omitempty"`
+	AWGInstalled      *bool                   `json:"awg_installed,omitempty"`
+	NativeInterface   string                  `json:"native_interface,omitempty"`
+	ProfileConfigured *bool                   `json:"profile_configured,omitempty"`
+	ProfileID         string                  `json:"profile_id,omitempty"`
+	USQUEProfileID    string                  `json:"usque_profile_id,omitempty"`
+	MASQUEAvailable   bool                    `json:"masque_available,omitempty"`
+	ProfileChecks     map[string]ProfileCheck `json:"profile_checks,omitempty"`
+}
+
+type ProfileCheck struct {
+	At int64 `json:"at"`
+	OK bool  `json:"ok"`
 }
 
 func (m *Mux) ProfileConfigured() bool {
@@ -47,17 +65,31 @@ func (m *Mux) SaveProfile(config string) error {
 }
 
 type Mux struct {
-	usque, awg engine.Engine
-	action     sync.Mutex
-	mu         sync.RWMutex
-	state      Status
+	usque, awg    engine.Engine
+	action        sync.Mutex
+	mu            sync.RWMutex
+	state         Status
+	generation    uint64
+	changing      bool
+	checkNative   func(context.Context) error
+	profileChecks map[string]ProfileCheck
 }
 
 func New(usque, awg engine.Engine, saved string) *Mux {
 	if saved != plane.WarpAWG {
 		saved = plane.WarpUSQUE
 	}
-	return &Mux{usque: usque, awg: awg, state: Status{Transport: saved}}
+	return &Mux{usque: usque, awg: awg, state: Status{Transport: saved}, generation: 1}
+}
+
+// ConfigureUnavailable sets a configuration error before the mux is started.
+func (m *Mux) ConfigureUnavailable(reason string) {
+	m.state.UnavailableReason = reason
+}
+
+// ConfigureNativeRecovery sets the ownership check before the mux is started.
+func (m *Mux) ConfigureNativeRecovery(check func(context.Context) error) {
+	m.checkNative = check
 }
 
 func (m *Mux) Status() Status {
@@ -68,7 +100,25 @@ func (m *Mux) Status() Status {
 	if native, ok := m.awg.(interface{ NativeInterface() string }); ok {
 		s.NativeInterface = native.NativeInterface()
 	}
+	if p, ok := m.awg.(interface{ ProfileID() string }); ok && !s.Pending {
+		s.ProfileID = p.ProfileID()
+	}
 	return s
+}
+
+// ProfileStatus includes optional capabilities for the profile management UI.
+func (m *Mux) ProfileStatus() Status {
+	status := m.Status()
+	m.mu.RLock()
+	status.ProfileChecks = maps.Clone(m.profileChecks)
+	m.mu.RUnlock()
+	if a, ok := m.usque.(masqueStager); ok {
+		status.MASQUEAvailable = a.CanStageMASQUE()
+		if status.MASQUEAvailable && !status.Pending {
+			status.USQUEProfileID = a.ProfileID()
+		}
+	}
+	return status
 }
 
 func (m *Mux) KernelInterface(usque string) string {
@@ -90,18 +140,29 @@ func (m *Mux) selected() engine.Engine {
 
 func (m *Mux) Kind() engine.Kind { return engine.KindUsque }
 
-func (m *Mux) withSelected(fn func(engine.Engine) error) error {
+func (m *Mux) withSelected(lifecycle bool, fn func(engine.Engine) error) error {
 	m.action.Lock()
 	defer m.action.Unlock()
 	e := m.selected()
 	if e == nil {
 		return errors.New("настройка выбранного транспорта WARP недоступна")
 	}
+	if lifecycle {
+		m.mu.Lock()
+		m.changing = true
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			m.changing = false
+			m.generation++
+			m.mu.Unlock()
+		}()
+	}
 	return fn(e)
 }
 
 func (m *Mux) Start(ctx context.Context) error {
-	return m.withSelected(func(e engine.Engine) error {
+	return m.withSelected(true, func(e engine.Engine) error {
 		if err := m.stopInactive(ctx); err != nil {
 			return err
 		}
@@ -114,9 +175,6 @@ func (m *Mux) Start(ctx context.Context) error {
 func (m *Mux) Recover(ctx context.Context) error {
 	m.action.Lock()
 	defer m.action.Unlock()
-	if m.Status().NativeInterface != "" && m.Status().Transport != plane.WarpAWG {
-		return nil
-	}
 	return m.stopInactive(ctx)
 }
 
@@ -132,15 +190,23 @@ func (m *Mux) stopInactive(ctx context.Context) error {
 	if err != nil || !info.Running {
 		return err
 	}
+	if _, native := inactive.(interface{ NativeInterface() string }); native {
+		if m.checkNative == nil {
+			return errors.New("принадлежность интерфейса KeeneticOS к WARP не подтверждена")
+		}
+		if err := m.checkNative(ctx); err != nil {
+			return err
+		}
+	}
 	return stopAndCheck(ctx, inactive)
 }
 
 func (m *Mux) Stop(ctx context.Context) error {
-	return m.withSelected(func(e engine.Engine) error { return e.Stop(ctx) })
+	return m.withSelected(true, func(e engine.Engine) error { return e.Stop(ctx) })
 }
 
 func (m *Mux) Restart(ctx context.Context) error {
-	return m.withSelected(func(e engine.Engine) error {
+	return m.withSelected(true, func(e engine.Engine) error {
 		if err := m.stopInactive(ctx); err != nil {
 			return err
 		}
@@ -149,19 +215,73 @@ func (m *Mux) Restart(ctx context.Context) error {
 }
 
 func (m *Mux) ApplyRouting(ctx context.Context, r engine.Routing) error {
-	return m.withSelected(func(e engine.Engine) error { return e.ApplyRouting(ctx, r) })
+	return m.withSelected(false, func(e engine.Engine) error { return e.ApplyRouting(ctx, r) })
+}
+
+func (m *Mux) observation() (engine.Engine, string, string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	transport := m.state.Transport
+	e := m.usque
+	if transport == plane.WarpAWG {
+		e = m.awg
+	}
+	if m.state.Pending || m.changing {
+		return e, transport, ""
+	}
+	return e, transport, strconv.FormatUint(m.generation, 10)
+}
+
+func observationDetail(detail map[string]string, transport, generation string) map[string]string {
+	next := make(map[string]string, len(detail)+2)
+	maps.Copy(next, detail)
+	next["transport"] = transport
+	next[GenerationKey] = generation
+	return next
 }
 
 func (m *Mux) Probe(ctx context.Context, target []string) (engine.Probe, error) {
-	if e := m.selected(); e != nil {
-		return e.Probe(ctx, target)
+	if e, transport, generation := m.observation(); e != nil {
+		id := ""
+		if profile, ok := e.(interface{ ProfileID() string }); ok && generation != "" {
+			id = profile.ProfileID()
+		}
+		p, err := e.Probe(ctx, target)
+		p.Detail = observationDetail(p.Detail, transport, generation)
+		if id != "" {
+			m.rememberProfileCheck(id, generation, err == nil && p.OK)
+		}
+		return p, err
 	}
 	return engine.Probe{}, errors.New("настройка выбранного транспорта WARP недоступна")
 }
 
+func (m *Mux) rememberProfileCheck(id, generation string, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.state.Pending || m.changing || generation != strconv.FormatUint(m.generation, 10) {
+		return
+	}
+	if m.profileChecks == nil {
+		m.profileChecks = make(map[string]ProfileCheck)
+	}
+	if _, known := m.profileChecks[id]; !known && len(m.profileChecks) >= 64 {
+		oldest := ""
+		for key, check := range m.profileChecks {
+			if oldest == "" || check.At < m.profileChecks[oldest].At {
+				oldest = key
+			}
+		}
+		delete(m.profileChecks, oldest)
+	}
+	m.profileChecks[id] = ProfileCheck{At: time.Now().Unix(), OK: ok}
+}
+
 func (m *Mux) Info(ctx context.Context) (engine.Info, error) {
-	if e := m.selected(); e != nil {
-		return e.Info(ctx)
+	if e, transport, generation := m.observation(); e != nil {
+		info, err := e.Info(ctx)
+		info.Detail = observationDetail(info.Detail, transport, generation)
+		return info, err
 	}
 	return engine.Info{Kind: m.Kind(), Health: engine.HealthDown}, nil
 }
@@ -169,52 +289,147 @@ func (m *Mux) Info(ctx context.Context) (engine.Info, error) {
 // Queue accepts a single transition and lets it finish even if the browser
 // or the controller connection closes. Status carries the result.
 func (m *Mux) Queue(ctx context.Context, p *plane.Manager, target string, onFinish func()) error {
+	return m.queue(ctx, p, target, nil, onFinish)
+}
+
+func (m *Mux) QueueProfile(ctx context.Context, p *plane.Manager, id, config string, onFinish func()) error {
+	adapter, ok := m.awg.(profileStager)
+	if id == "" || !ok {
+		return ErrProfileUnavailable
+	}
+	return m.queue(ctx, p, plane.WarpAWG, func() (func() error, func() error, error) {
+		return adapter.StageProfile(id, config)
+	}, onFinish)
+}
+
+type MASQUEProfile struct {
+	ID     string
+	Config []byte
+	SNI    string
+	Port   int
+	HTTP2  bool
+	IPv6   bool
+}
+
+func (m *Mux) QueueMASQUE(ctx context.Context, p *plane.Manager, profile MASQUEProfile, onFinish func()) error {
+	adapter, ok := m.usque.(masqueStager)
+	if !ok || !adapter.CanStageMASQUE() {
+		return errors.New("Для применения профиля MASQUE обновите компонент USQUE")
+	}
+	return m.queue(ctx, p, plane.WarpUSQUE, func() (func() error, func() error, error) {
+		return adapter.StageMASQUE(profile.ID, profile.Config, profile.SNI, profile.Port, profile.HTTP2, profile.IPv6)
+	}, onFinish)
+}
+
+type stagedProfile func() (stage, restore func() error, err error)
+
+func (m *Mux) queue(ctx context.Context, p *plane.Manager, target string, selection stagedProfile, onFinish func()) error {
 	if target != plane.WarpUSQUE && target != plane.WarpAWG {
 		return ErrTransport
 	}
 	m.mu.Lock()
-	if m.state.Pending || p == nil || m.awg == nil {
+	if m.state.Pending {
 		m.mu.Unlock()
-		return errors.New("переключение WARP занято или недоступно")
+		return errors.New("переключение WARP уже выполняется")
 	}
-	if m.state.Transport == target {
+	sameUSQUEProfile := target == plane.WarpUSQUE && m.state.Transport == target && selection != nil
+	if !sameUSQUEProfile && (p == nil || m.awg == nil || !p.Cfg.Apply) {
+		reason := m.state.UnavailableReason
+		m.mu.Unlock()
+		if reason != "" {
+			return errors.New(reason)
+		}
+		return errors.New("для переключения WARP включите применение маршрутов Keenetic (PLANE_APPLY=1)")
+	}
+	if m.state.Transport == target && selection == nil {
 		m.mu.Unlock()
 		onFinish()
 		return nil
+	}
+	if target == plane.WarpAWG {
+		if adapter, ok := m.awg.(interface{ Installed() bool }); ok && !adapter.Installed() {
+			m.mu.Unlock()
+			return errors.New("установите комплект AmneziaWG")
+		}
 	}
 	m.state.Pending, m.state.Error = true, ""
 	m.mu.Unlock()
 	go func() {
 		m.action.Lock()
-		err := m.change(ctx, p, target)
+		slog.Info("переключение WARP начато", "warp_event", true, "transport", target)
+		err := m.changeWithProfile(ctx, p, target, selection)
 		m.action.Unlock()
 		m.mu.Lock()
 		m.state.Pending = false
+		m.generation++
 		if err != nil {
 			m.state.Error = err.Error()
 		}
 		m.mu.Unlock()
+		if err != nil {
+			slog.Warn("переключение WARP не выполнено", "warp_event", true, "transport", target)
+		} else {
+			slog.Info("переключение WARP завершено", "warp_event", true, "transport", target)
+		}
 		onFinish()
 	}()
 	return nil
 }
 
 func (m *Mux) change(ctx context.Context, p *plane.Manager, target string) error {
+	return m.changeWithProfile(ctx, p, target, nil)
+}
+
+type profileStager interface {
+	StageProfile(id, config string) (stage, restore func() error, err error)
+}
+
+type masqueStager interface {
+	CanStageMASQUE() bool
+	ProfileID() string
+	StageMASQUE(id string, config []byte, sni string, port int, http2, ipv6 bool) (stage, restore func() error, err error)
+}
+
+func (m *Mux) changeWithProfile(ctx context.Context, p *plane.Manager, target string, selection stagedProfile) error {
 	old, next := m.selected(), m.usque
 	if target == plane.WarpAWG {
 		next = m.awg
-	}
-	if ready, ok := next.(interface{ Preflight(context.Context) error }); ok {
-		if err := ready.Preflight(ctx); err != nil {
-			return err
-		}
 	}
 	info, err := old.Info(ctx)
 	if err != nil {
 		return err
 	}
-	return p.SwitchWarp(ctx, target, info.Iface, func(prepare, bind, restore func(context.Context) error, commit func() error) error {
-		return switchTransport(ctx, old, next, switchHooks{prepare: prepare, bind: bind, restore: restore, commit: func() error {
+	if target == plane.WarpAWG && !info.Running {
+		return errors.New("запустите USQUE перед переключением на AmneziaWG")
+	}
+	var stage, unstage func() error
+	if selection != nil {
+		if ready, ok := next.(interface{ PreflightDevice(context.Context) error }); ok {
+			if err := ready.PreflightDevice(ctx); err != nil {
+				return err
+			}
+		}
+		if stage, unstage, err = selection(); err != nil {
+			return err
+		}
+	} else if ready, ok := next.(interface{ Preflight(context.Context) error }); ok {
+		if err := ready.Preflight(ctx); err != nil {
+			return err
+		}
+	}
+	if m.Status().Transport == target && target == plane.WarpUSQUE {
+		noChange := func(context.Context) error { return nil }
+		return switchTransport(ctx, old, next, switchHooks{
+			prepare: noChange, stage: stage, unstage: unstage, bind: noChange,
+			restore: noChange, commit: func() error { return nil },
+		})
+	}
+	changeRouting := p.SwitchWarp
+	if selection != nil {
+		changeRouting = p.ReplaceWarpProfile
+	}
+	return changeRouting(ctx, target, info.Iface, func(prepare, bind, restore func(context.Context) error, commit func() error) error {
+		return switchTransport(ctx, old, next, switchHooks{prepare: prepare, stage: stage, unstage: unstage, bind: bind, restore: restore, commit: func() error {
 			if err := commit(); err != nil {
 				return err
 			}

@@ -8,6 +8,7 @@ USQUE_BIN="/opt/usr/bin/usque"
 PIDFILE="/opt/var/run/usque.pid"
 CONFIG_FILE="/opt/etc/usque/usque.conf"
 SESSION_FILE="/opt/etc/usque/session.conf"
+MASQUE_PROFILE_FILE="/opt/etc/usque/horizon-masque.json"
 
 # --- observability / web-ui integration ---
 LOG_FILE="/opt/var/log/usque.log"

@@ -7,9 +7,21 @@ fn_start() {
     fi
 
     fn_validate_config || return 1
+    fn_load_masque_profile || {
+        echo "Invalid MASQUE profile" >&2
+        return 1
+    }
+    if [ "$MASQUE_PROFILE_SELECTED" = "1" ]; then
+        fn_masque_profile_capable || {
+            echo "Installed USQUE does not support MASQUE profiles" >&2
+            return 1
+        }
+    fi
     fn_resolve_tun_interface_config || return 1
     fn_check_tun_interface || return 1
-    fn_create_session_if_required || return 1
+    if [ "$MASQUE_PROFILE_SELECTED" = "0" ]; then
+        fn_create_session_if_required || return 1
+    fi
 
     fn_acquire_tun_inerface || return 1
 
@@ -105,6 +117,10 @@ info)
     ;;
 probe)
     fn_probe
+    ;;
+masque-profile-capability)
+    fn_masque_profile_capable || exit 1
+    echo "masque.profile 1"
     ;;
 _event)
     # called by the usque --on-connect / --on-disconnect hooks

@@ -142,11 +142,12 @@ export function apiFetch(path: string, init: RequestInit = {}): Promise<Response
   return fetch(`${BASE}${path}`, { ...init, headers: merged });
 }
 
-export async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+export async function req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     method,
     headers: headers(body !== undefined),
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const text = await res.text();
   let json: unknown = null;
@@ -165,6 +166,10 @@ export async function req<T>(method: string, path: string, body?: unknown): Prom
 const v1 = (p: string) => `/api/v1${p}`;
 
 export type WarpTransportStatus = S['WarpTransportStatus'];
+export type WarpScoutOptions = S['WarpScoutOptions'];
+export type WarpScoutProfile = S['WarpScoutProfile'];
+export type WarpScoutResult = S['WarpScoutResult'];
+export type WarpScoutStatus = S['WarpScoutStatus'];
 
 export const api = {
   nfqwsFiles: (section: 'config' | 'lists' | 'scripts') =>
@@ -180,6 +185,17 @@ export const api = {
   logsDebug: () => req<LogDebug>('GET', v1('/logs/debug')),
   setLogsDebug: (on: boolean, minutes = 30) => req<LogDebug>('PUT', v1('/logs/debug'), { on, minutes }),
   warpTransport: () => req<WarpTransportStatus>('GET', v1('/warp/transport')),
+  warpScout: (signal?: AbortSignal) => req<WarpScoutStatus>('GET', v1('/warp/scout'), undefined, signal),
+  warpScoutRegister: () => req<WarpScoutStatus>('POST', v1('/warp/scout/register')),
+  warpScoutPreview: (options: WarpScoutOptions) =>
+    req<{ args: string[] }>('POST', v1('/warp/scout/preview'), options),
+  warpScoutStart: (options: WarpScoutOptions) =>
+    req<WarpScoutStatus>('POST', v1('/warp/scout/scan'), options),
+  warpScoutStop: () => req<WarpScoutStatus>('DELETE', v1('/warp/scout/scan')),
+  warpScoutSave: (run_id: string, endpoint: string, name: string) =>
+    req<WarpScoutProfile>('POST', v1('/warp/scout/profiles'), { run_id, endpoint, name }),
+  warpScoutApply: (id: string) =>
+    req<WarpTransportStatus>('POST', v1('/warp/scout/profiles/' + encodeURIComponent(id) + '/apply')),
   setWarpProfile: (config: string) => req<S['Ok']>('PUT', v1('/warp/profile'), { config }),
   setWarpTransport: (transport: WarpTransportStatus['transport']) =>
     req<WarpTransportStatus>('PUT', v1('/warp/transport'), { transport }),
