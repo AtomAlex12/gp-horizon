@@ -294,8 +294,14 @@ fn_info() {
     echo "traffic.rx_dropped $(fn_iface_stat rx_dropped)"
     echo "traffic.tx_dropped $(fn_iface_stat tx_dropped)"
 
-    echo "config.sni ${SNI:-}"
-    echo "config.http2 ${HTTP2_ENABLE:-0}"
+    local sni="${SNI:-}" http2="${HTTP2_ENABLE:-0}"
+    if fn_load_masque_profile && [ "$MASQUE_PROFILE_SELECTED" = "1" ]; then
+        sni="$MASQUE_PROFILE_SNI"
+        http2=0
+        [ "$MASQUE_PROFILE_MODE" != "http2" ] || http2=1
+    fi
+    echo "config.sni $sni"
+    echo "config.http2 $http2"
     echo "config.iface_ip ${IFACE_IP:-}"
 
     local routes n
@@ -345,17 +351,62 @@ fn_probe() {
     echo "ts $(date +%s 2>/dev/null || echo 0)"
 }
 
+fn_masque_profile_capable() {
+    local help flag
+    [ -x "$USQUE_BIN" ] || return 1
+    help=$("$USQUE_BIN" nativetun --help 2>/dev/null) || return 1
+    for flag in connect-port sni-address http2 ipv6; do
+        printf '%s\n' "$help" | grep -Eq -- "(^|[[:space:]])--$flag([[:space:]]|$)" || return 1
+    done
+}
+
+# Read the fixed metadata line; the rest of the private JSON goes only to USQUE.
+# In particular, never source this file. Its launch arguments enter a wrapper.
+fn_load_masque_profile() {
+    MASQUE_PROFILE_SELECTED=0
+    [ -n "${MASQUE_PROFILE_FILE:-}" ] || return 0
+    [ ! -L "$MASQUE_PROFILE_FILE" ] || return 1
+    [ -e "$MASQUE_PROFILE_FILE" ] || return 0
+    [ -f "$MASQUE_PROFILE_FILE" ] || return 1
+    [ "$(stat -c %a "$MASQUE_PROFILE_FILE" 2>/dev/null)" = "600" ] || return 1
+
+    local header prefix suffix id sni port mode family
+    IFS= read -r header < "$MASQUE_PROFILE_FILE" || return 1
+    prefix='{"horizon-masque-v1":"'
+    suffix='",'
+    case "$header" in
+        "$prefix"*"$suffix") header=${header#"$prefix"}; header=${header%"$suffix"} ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$header" |
+        LC_ALL=C grep -Eq '^[A-Za-z0-9-]{1,64} [A-Za-z0-9][A-Za-z0-9.-]{0,252} [1-9][0-9]{0,4} (quic|http2) [46]$' ||
+        return 1
+    IFS=' ' read -r id sni port mode family <<EOF
+$header
+EOF
+    [ "$port" -le 65535 ] || return 1
+    printf '%s\n' "$sni" | LC_ALL=C grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$' ||
+        return 1
+    MASQUE_PROFILE_SELECTED=1
+    MASQUE_PROFILE_SNI="$sni"
+    MASQUE_PROFILE_PORT="$port"
+    MASQUE_PROFILE_MODE="$mode"
+    MASQUE_PROFILE_FAMILY="$family"
+}
+
 fn_daemon_args() {
     local iface
     iface=$(fn_iface_netname)
-    local args="nativetun --config \"$SESSION_FILE\" --interface-name $iface --no-iproute2"
-
-    if [ -n "$SNI" ]; then
-        args="$args -s $SNI"
-    fi
-
-    if [ "$HTTP2_ENABLE" = "1" ]; then
-        args="$args --http2"
+    local args
+    if [ "${MASQUE_PROFILE_SELECTED:-0}" = "1" ]; then
+        args="nativetun --config \"$MASQUE_PROFILE_FILE\" --interface-name $iface --no-iproute2"
+        args="$args -s $MASQUE_PROFILE_SNI -P $MASQUE_PROFILE_PORT"
+        [ "$MASQUE_PROFILE_MODE" != "http2" ] || args="$args --http2"
+        [ "$MASQUE_PROFILE_FAMILY" != "6" ] || args="$args -6"
+    else
+        args="nativetun --config \"$SESSION_FILE\" --interface-name $iface --no-iproute2"
+        [ -z "$SNI" ] || args="$args -s $SNI"
+        [ "$HTTP2_ENABLE" != "1" ] || args="$args --http2"
     fi
 
     if fn_hooks_active; then

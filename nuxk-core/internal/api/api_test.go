@@ -291,6 +291,7 @@ func TestComponentsAPI(t *testing.T) {
 		"/api/v1/components/tor/install":    http.StatusNotFound,
 		"/api/v1/components/nfqws2/install": http.StatusConflict,
 		"/api/v1/components/warp/install":   http.StatusServiceUnavailable,
+		"/api/v1/components/awg/install":    http.StatusServiceUnavailable,
 	} {
 		if w := do(h, "POST", path, "", "127.0.0.1:1", ""); w.Code != code {
 			t.Errorf("%s: %d %s", path, w.Code, w.Body)

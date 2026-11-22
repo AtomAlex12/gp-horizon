@@ -21,12 +21,14 @@ type runner interface {
 }
 
 type Adapter struct {
-	x runner
+	x                runner
+	profilePath      string
+	masqueCapability masqueCapabilityCache
 }
 
 // New returns a usque adapter driving the given S51usque script path.
 func New(script string) *Adapter {
-	return &Adapter{x: engine.Exec{Script: script}}
+	return &Adapter{x: engine.Exec{Script: script}, profilePath: masqueProfilePath}
 }
 
 func (a *Adapter) Kind() engine.Kind { return engine.KindUsque }

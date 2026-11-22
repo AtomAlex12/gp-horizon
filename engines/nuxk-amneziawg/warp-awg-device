@@ -4,6 +4,9 @@ set -u
 umask 077
 
 iface=awg0
+bundle_dir=/opt/libexec/nuxk/amneziawg
+install_lock=/tmp/nuxk-awg-install.lock
+procdir=/proc
 rundir=/opt/var/run/nuxk-warp-awg
 pidfile=$rundir/pid
 table=28277
@@ -14,13 +17,37 @@ die() {
     exit 1
 }
 
+select_tools() {
+    daemon=$bundle_dir/amneziawg-go
+    tool=$bundle_dir/awg
+    if [ ! -L "$bundle_dir" ] && [ ! -L "$daemon" ] && [ ! -L "$tool" ] &&
+        [ -f "$daemon" ] && [ -x "$daemon" ] && [ -f "$tool" ] && [ -x "$tool" ]; then
+        return 0
+    fi
+    daemon=$(command -v amneziawg-go) || die "AmneziaWG: нет утилиты amneziawg-go"
+    tool=$(command -v awg) || die "AmneziaWG: нет утилиты awg"
+}
+
 owned() {
+    local target argv legacy private candidate
     [ -r "$pidfile" ] || return 1
     read -r pid < "$pidfile" || return 1
     case "$pid" in ''|*[!0-9]*) return 1 ;; esac
-    target=$(readlink "/proc/$pid/exe") || return 1
-    [ "$target" = "$(readlink -f "$(command -v amneziawg-go)")" ] || return 1
-    [ "$(tr '\000' ' ' < "/proc/$pid/cmdline")" = "$(command -v amneziawg-go) -f $iface " ]
+    target=$(readlink "$procdir/$pid/exe") || return 1
+    argv=$(tr '\000' ' ' < "$procdir/$pid/cmdline") || return 1
+    private=$bundle_dir/amneziawg-go
+    legacy=$(command -v amneziawg-go) || legacy=
+    for candidate in "$private" "$legacy"; do
+        [ -n "$candidate" ] && [ "$argv" = "$candidate -f $iface " ] &&
+            [ "$target" = "$(readlink -f "$candidate")" ] || continue
+        if [ "$candidate" = "$private" ]; then
+            device_tool=$bundle_dir/awg
+        else
+            device_tool=$(command -v awg) || device_tool=
+        fi
+        return 0
+    done
+    return 1
 }
 
 link_exists() {
@@ -60,9 +87,15 @@ stop() {
     fi
 }
 
+stop_if_owned() {
+    if owned || { [ -f "$pidfile" ] && ! link_exists; }; then
+        stop
+    fi
+}
+
 check() {
-    for tool in amneziawg-go awg ip curl; do
-        command -v "$tool" >/dev/null || die "AmneziaWG: нет утилиты $tool"
+    for dependency in ip curl; do
+        command -v "$dependency" >/dev/null || die "AmneziaWG: нет утилиты $dependency"
     done
     case "$(ip -V 2>/dev/null)" in
         *iproute2*) ;;
@@ -74,7 +107,13 @@ check() {
     fi
 }
 
-start() {
+start() (
+    # Keep package activation from racing creation of awg0. The installer
+    # checks the interface while holding this same lock.
+    mkdir -m 700 "$install_lock" 2>/dev/null || die "AmneziaWG: дождитесь установки пакета или запуска туннеля"
+    trap 'rmdir "$install_lock" 2>/dev/null' EXIT
+    trap 'exit 1' HUP INT TERM
+    select_tools
     check
     if owned && link_exists; then
         return 0
@@ -88,7 +127,6 @@ start() {
     fi
     read -r address mtu || return 1
     mkdir -p "$rundir" || return 1
-    daemon=$(command -v amneziawg-go)
     LOG_LEVEL=silent "$daemon" -f "$iface" </dev/null >/dev/null 2>&1 &
     child=$!
     if ! printf '%s\n' "$child" > "$pidfile"; then
@@ -96,7 +134,7 @@ start() {
         return 1
     fi
     n=0
-    until link_exists && awg show "$iface" public-key >/dev/null 2>&1; do
+    until link_exists && "$tool" show "$iface" public-key >/dev/null 2>&1; do
         n=$((n + 1))
         if [ "$n" -ge 5 ] || ! kill -0 "$child" 2>/dev/null; then
             stop
@@ -106,7 +144,7 @@ start() {
     done
     # Entware's /dev may omit /dev/stdin; procfs exposes the same descriptor.
     # Discard awg errors, which can quote a config line containing a secret.
-    if ! awg setconf "$iface" /proc/self/fd/0 >/dev/null 2>&1 ||
+    if ! "$tool" setconf "$iface" /proc/self/fd/0 >/dev/null 2>&1 ||
         ! ip -4 address add "$address" dev "$iface" ||
         ! ip link set dev "$iface" mtu "$mtu" up ||
         ! ip -4 route add default dev "$iface" table "$table" ||
@@ -114,17 +152,21 @@ start() {
         stop
         return 1
     fi
-}
+)
 
 info() {
     if owned && link_exists; then
         printf 'service.running 1\nservice.pid %s\n' "$pid"
         for counter in rx_bytes tx_bytes; do
-            read -r value < "/sys/class/net/$iface/statistics/$counter" || value=0
-            printf 'traffic.%s %s\n' "$counter" "$value"
+            if read -r value 2>/dev/null < "/sys/class/net/$iface/statistics/$counter"; then
+                printf 'traffic.%s %s\n' "$counter" "$value"
+            fi
         done
-        awg show "$iface" endpoints 2>/dev/null |
+        [ -n "$device_tool" ] || return 0
+        "$device_tool" show "$iface" endpoints 2>/dev/null |
             awk '$2 != "(none)" { print "tunnel.endpoint " $2; exit }'
+        "$device_tool" show "$iface" latest-handshakes 2>/dev/null |
+            awk '$2 ~ /^[0-9]+$/ && $2 > ts { ts = $2 } END { if (ts > 0) printf "tunnel.handshake_unix %.0f\n", ts }'
     else
         printf 'service.running 0\n'
     fi
@@ -256,9 +298,13 @@ route_disable() {
 }
 
 case "${1:-}" in
-    check) check ;;
+    check)
+        [ ! -e "$install_lock" ] || die "AmneziaWG: дождитесь установки пакета или запуска туннеля"
+        select_tools && check
+        ;;
     start) start ;;
     stop) stop ;;
+    stop-if-owned) stop_if_owned ;;
     info) info ;;
     probe) probe ;;
     route-check) route_check && require_addrtype ;;

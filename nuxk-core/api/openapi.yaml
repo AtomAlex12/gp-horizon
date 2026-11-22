@@ -40,6 +40,140 @@ tags:
   - { name: suggest, description: "route suggestions: probe a domain, say why it doesn't open and which way out works" }
 
 paths:
+  /api/v1/warp/scout:
+    get:
+      tags: [engines]
+      operationId: warpScout
+      responses:
+        "200":
+          description: WARPSCOUT state and saved profiles
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WarpScoutStatus" }
+  /api/v1/warp/scout/register:
+    post:
+      tags: [engines]
+      operationId: warpScoutRegister
+      responses:
+        "202":
+          description: Registration started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WarpScoutStatus" }
+  /api/v1/warp/scout/preview:
+    post:
+      tags: [engines]
+      operationId: warpScoutPreview
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WarpScoutOptions" }
+      responses:
+        "200":
+          description: Arguments controlled by the form
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [args]
+                properties:
+                  args: { type: array, items: { type: string } }
+  /api/v1/warp/scout/scan:
+    post:
+      tags: [engines]
+      operationId: warpScoutStart
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WarpScoutOptions" }
+      responses:
+        "202":
+          description: Scan started
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WarpScoutStatus" }
+    delete:
+      tags: [engines]
+      operationId: warpScoutStop
+      responses:
+        "202":
+          description: Cancellation requested
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WarpScoutStatus" }
+  /api/v1/warp/scout/profiles:
+    post:
+      tags: [engines]
+      operationId: warpScoutSave
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/WarpScoutSelection" }
+      responses:
+        "201":
+          description: Selected result saved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WarpScoutProfile" }
+  /api/v1/warp/scout/profiles/{id}/keenetic.conf:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    get:
+      tags: [engines]
+      operationId: warpScoutKeeneticDownload
+      summary: Download a private config for manual WireGuard import in KeeneticOS
+      responses:
+        "200":
+          description: Config attachment for the selected saved profile, including its private key
+          headers:
+            Content-Disposition:
+              schema: { type: string }
+            Cache-Control:
+              schema: { type: string, enum: [no-store] }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "400": { description: Profile protocol incompatible with WireGuard }
+        "401": { description: Authentication required }
+        "404": { description: Profile not found }
+        "409": { description: WARPSCOUT unavailable }
+
+  /api/v1/warp/scout/profiles/{id}/apply:
+    parameters:
+      - { in: path, name: id, required: true, schema: { type: string } }
+    post:
+      tags: [engines]
+      operationId: warpScoutApply
+      summary: Apply a saved WARPSCOUT profile
+      description: >
+        A saved WireGuard or AmneziaWG profile can provision a dedicated Keenetic
+        WireGuard interface on first use. The transition is asynchronous.
+        Read the transport status for the final probe and rollback outcome.
+      responses:
+        "202":
+          description: Profile transition queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WarpTransportStatus" }
+        "409": { description: WARP or profile transition unavailable }
+
+  /api/v1/warp/tunnels/check:
+    post:
+      tags: [engines]
+      operationId: checkWarpTunnels
+      summary: Check USQUE and the dedicated Keenetic WireGuard independently
+      responses:
+        "200":
+          description: Observed interface states and probe results
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WarpTunnelCheck" }
+        "401": { description: Authentication required }
+        "409": { description: Another WARP operation is running }
+
   /api/v1/warp/profile:
     put:
       tags: [engines]
@@ -661,7 +795,7 @@ paths:
     get:
       tags: [update]
       operationId: components
-      summary: WARP, VLESS, SmartDNS, nfqws2 — which are on the router, which the panel can add
+      summary: WARP, AmneziaWG, VLESS, SmartDNS, nfqws2 — which are on the router, which the panel can add
       responses:
         "200":
           description: the components and the last install started from the panel
@@ -675,14 +809,14 @@ paths:
       operationId: installComponent
       summary: Add a component to the router — its own `nuxk <component> --yes`, in the background
       description: >
-        The same as from SSH (`nuxk nfqws2|warp|vless|dns`): the files of
+        The same as from SSH (`nuxk nfqws2|warp|awg|vless|dns`): the files of
         this release, checked against its SHA256SUMS; WARP and VLESS create
         a Keenetic interface and save the router's configuration (each
-        component's `confirm` says what it does). The agent restarts on the
-        way: the panel follows the run in GET /components. One run at a
-        time, updates included.
+        component's `confirm` says what it does). AmneziaWG leaves the agent
+        and the selected transport running. The panel follows the run in
+        GET /components. One run at a time, updates included.
       parameters:
-        - { name: id, in: path, required: true, schema: { type: string, enum: [nfqws2, warp, vless, smartdns] } }
+        - { name: id, in: path, required: true, schema: { type: string, enum: [nfqws2, warp, awg, scout, vless, smartdns] } }
       responses:
         "202":
           description: started; the run is in `run`
@@ -969,6 +1103,121 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
 
   schemas:
+    WarpScoutOptions:
+      type: object
+      properties:
+        protocol: { type: string, enum: [awg, wg, masque, masque-h2] }
+        ipv6: { type: boolean }
+        tun_ping: { type: boolean }
+        speed: { type: boolean }
+        full: { type: boolean }
+        gen_junk: { type: boolean }
+        node: { type: string }
+        country: { type: string }
+        exclude_node: { type: string }
+        exclude_country: { type: string }
+        target: { type: string }
+        sweep_ports: { type: string }
+        ping_target: { type: string }
+        i1: { type: string }
+        gen_i1: { type: string }
+        i1_sni: { type: string }
+        masque_sni: { type: string }
+        sample: { type: integer }
+        port: { type: integer }
+        tun_ping_count: { type: integer }
+        timeout: { type: integer }
+        tunnel_jobs: { type: integer }
+        masque_attempts: { type: integer }
+        jc: { type: integer }
+        jmin: { type: integer }
+        jmax: { type: integer }
+    WarpScoutResult:
+      type: object
+      required: [endpoint, ok]
+      properties:
+        endpoint: { type: string }
+        ok: { type: boolean }
+        endpoint_ping_ms: { type: number }
+        tunnel_ping_ms: { type: number }
+        loss_percent: { type: number }
+        speed_mbps: { type: number }
+        seen_as: { type: string }
+        node: { type: string }
+        node_location: { type: string }
+
+    WarpScoutProfile:
+      type: object
+      required: [id, name, protocol, endpoint, created_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        protocol: { type: string, enum: [awg, wg, masque, masque-h2] }
+        endpoint: { type: string }
+        created_at: { type: string, format: date-time }
+        sni: { type: string }
+        port: { type: integer }
+        mode: { type: string }
+
+    WarpScoutSelection:
+      type: object
+      required: [run_id, endpoint, name]
+      properties:
+        run_id: { type: string }
+        endpoint: { type: string }
+        name: { type: string, maxLength: 48 }
+
+    WarpScoutJob:
+      type: object
+      required: [id, kind, state, results]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [scan, register] }
+        state: { type: string, enum: [running, done, stopped, error] }
+        args: { type: array, items: { type: string } }
+        options: { $ref: "#/components/schemas/WarpScoutOptions" }
+        results: { type: array, items: { $ref: "#/components/schemas/WarpScoutResult" } }
+        error: { type: string }
+        progress:
+          type: array
+          maxItems: 30
+          description: Recent public progress events for a scan, in ascending sequence order.
+          items:
+            type: object
+            required: [seq, at, message]
+            properties:
+              seq: { type: integer, minimum: 1, description: Sequence number within this scan }
+              at: { type: integer, format: int64, description: Unix time in seconds }
+              message: { type: string }
+
+    WarpScoutStatus:
+      type: object
+      required: [available, registered, profiles, job]
+      properties:
+        available: { type: boolean }
+        registered: { type: boolean }
+        profiles: { type: array, items: { $ref: "#/components/schemas/WarpScoutProfile" } }
+        job:
+          oneOf:
+            - { $ref: "#/components/schemas/WarpScoutJob" }
+            - { type: "null" }
+
+    WarpTunnelObservation:
+      type: object
+      required: [state]
+      properties:
+        state: { type: string, enum: [not_configured, unavailable, down, probe_failed, working] }
+        interface: { type: string }
+        egress_ip: { type: string }
+
+    WarpTunnelCheck:
+      type: object
+      required: [selected, usque, keenetic]
+      properties:
+        selected: { type: string, enum: [usque, amneziawg] }
+        usque: { $ref: "#/components/schemas/WarpTunnelObservation" }
+        keenetic: { $ref: "#/components/schemas/WarpTunnelObservation" }
+
     WarpTransportStatus:
       type: object
       required: [transport, available, pending]
@@ -977,9 +1226,22 @@ components:
         available: { type: boolean }
         pending: { type: boolean }
         error: { type: string }
-        awg_installed: { type: boolean }
+        unavailable_reason: { type: string, description: "Причина недоступности переключения WARP из-за конфигурации узла" }
+        awg_installed: { type: boolean, description: "Доступен приватный или ручной комплект AmneziaWG либо штатный интерфейс WireGuard KeeneticOS" }
         profile_configured: { type: boolean }
         native_interface: { type: string, description: "ID штатного WireGuard в KeeneticOS" }
+        profile_id: { type: string, description: "Saved WARPSCOUT profile loaded into AmneziaWG" }
+        usque_profile_id: { type: string, description: "Saved WARPSCOUT profile loaded into USQUE" }
+        masque_available: { type: boolean, description: "The installed USQUE helper supports saved MASQUE profiles" }
+        profile_checks:
+          type: object
+          description: Last observations of previously active profiles in this agent process
+          additionalProperties:
+            type: object
+            required: [at, ok]
+            properties:
+              at: { type: integer }
+              ok: { type: boolean }
     SuggestPath:
       type: object
       required: [via, result, tries, opened, acceptable]
@@ -1408,6 +1670,13 @@ components:
         on_down: { $ref: "#/components/schemas/OnDown" }
         warp_transport: { type: string, enum: [usque, amneziawg], readOnly: true }
         warp_native_iface: { type: string, readOnly: true }
+        warp_native_profile:
+          type: object
+          readOnly: true
+          required: [interface, id]
+          properties:
+            interface: { type: string }
+            id: { type: string }
         manage_desync: { type: boolean, description: nuxk owns nfqws2's hostlist (set by the first DPI list) }
 
     PlaneGroup:
@@ -1504,7 +1773,7 @@ components:
       type: object
       required: [id, name, about, confirm, installed, can_install]
       properties:
-        id: { type: string, enum: [nfqws2, warp, vless, smartdns] }
+        id: { type: string, enum: [nfqws2, warp, awg, scout, vless, smartdns] }
         name: { type: string }
         about: { type: string, description: "what it's for" }
         confirm: { type: string, description: "what installing does to the router — for the confirmation" }

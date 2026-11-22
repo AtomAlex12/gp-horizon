@@ -68,6 +68,10 @@
   });
 </script>
 
+{#snippet openSystem()}
+  <button class="ghost" onclick={() => go('system')}>Открыть «Систему»</button>
+{/snippet}
+
 <GpWorkspace {active} {go} api={currentAPI} {online} {version} checking={!checked && node.via === 'controller'}>
   {#if node.via !== 'controller'}
     <section class="card empty">
@@ -76,33 +80,39 @@
     </section>
   {:else if currentAPI === '2'}
     {#if !online && visible}
-      <p role="status" class="banner warn">{error || (gpInfo ? `Плагин GP: ${PHASE_LABEL[gpInfo.phase]}.` : 'Нет связи с ядром.')}</p>
+      <div class="banner warn row">
+        <span role="status">{error || (gpInfo ? `GP Plane: ${PHASE_LABEL[gpInfo.phase]}.` : 'Нет связи с ядром GP Plane.')}</span>
+        {@render openSystem()}
+      </div>
     {/if}
     <Gp2Workspace {active} {visible} connected={online} {go} />
   {:else if currentAPI === '1' && online}
     {@render children()}
   {:else if !st}
     <p class="muted">{error || 'Проверяем подключение…'}</p>
+    {#if error}{@render openSystem()}{/if}
   {:else if !st.host}
     <section class="card empty">
-      <h2>Плагины недоступны</h2>
+      <h2>GP Plane недоступен</h2>
       <p>{st.reason ?? 'Контроллер запущен без хоста плагинов.'}</p>
+      {@render openSystem()}
     </section>
   {:else if gpInfo?.phase === 'running' || gpInfo?.runtime_running}
     <p class="hint">{error || 'Проверяем версию API…'}</p>
+    {#if error}{@render openSystem()}{/if}
   {:else}
     <section class="card empty">
-      <h2>Нужен плагин GP</h2>
+      <h2>GP Plane недоступен</h2>
       <p>
         {#if !gpInfo}
-          В этой сборке контроллера нет рецепта плагина GP.
+          Эта сборка контроллера не поддерживает GP Plane.
         {:else if gpInfo.phase === 'absent'}
-          Плагин GP ещё не установлен.
+          GP Plane ещё не установлен.
         {:else}
-          Плагин GP сейчас: {PHASE_LABEL[gpInfo.phase]}.{gpInfo.last_error ? ` ${gpInfo.last_error}` : ''}
+          GP Plane: {PHASE_LABEL[gpInfo.phase]}.{gpInfo.last_error ? ` ${gpInfo.last_error}` : ''}
         {/if}
       </p>
-      {#if gpInfo}<button onclick={() => go('plugins')}>Открыть «Плагины»</button>{/if}
+      {@render openSystem()}
     </section>
   {/if}
 </GpWorkspace>

@@ -1,0 +1,21 @@
+# WARP endpoints: 2 working / 3 probed
+# sorted by in-tunnel loss, then in-tunnel ping
+# ENDPOINT PING = ICMP ping to the endpoint address from this host, no tunnel involved
+# TUN PING / LOSS = RTT and packet loss measured inside the tunnel, to 1.1.1.1
+# SPEED = download throughput measured inside the tunnel; the ordering does not depend on it
+# SEEN AS = region external services see through the tunnel
+# NODE / NODE LOCATION = Cloudflare WARP edge node the tunnel landed on, and where it sits
+# One /24 pool can land on several different nodes - NODE is per endpoint, not per subnet
+
+ENDPOINT               ENDPOINT PING TUN PING  LOSS   SPEED       SEEN AS    NODE   NODE LOCATION
+198.51.100.24:2408     15ms          22ms      0%     16.0 Mbps   GB         LHR    London, GB
+198.51.100.24:500      18ms          0.55ms    20%    25.5 Mbps   DE         FRA    Frankfurt, DE
+
+# 1 torn down (handshake ok, data flowed, then cut and never recovered)
+ENDPOINT               ENDPOINT PING TUN PING  LOSS   SPEED       SEEN AS    NODE   NODE LOCATION
+198.51.100.5:4500      ?             ?         70%    -           DE         FRA    Frankfurt, DE
+
+# Best endpoint per node (lowest in-tunnel loss, then in-tunnel ping)
+NODE   ENDPOINT               ENDPOINT PING TUN PING  LOSS   SPEED       SEEN AS    NODE LOCATION
+LHR    198.51.100.24:2408     15ms          22ms      0%     16.0 Mbps   GB         London, GB
+FRA    198.51.100.24:500      18ms          0.55ms    20%    25.5 Mbps   DE         Frankfurt, DE

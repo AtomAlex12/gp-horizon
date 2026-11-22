@@ -64,6 +64,8 @@ type Manager struct {
 	Store Store
 	Cfg   Config
 	AWG   WarpRouting // optional Linux data plane for the same WARP group
+	// Clean up the previous Entware data plane even when the current adapter is native.
+	CleanupInactiveAWG func(context.Context) error
 
 	kick   chan struct{}
 	edit   sync.Mutex // serializes every desired-list update
@@ -148,6 +150,7 @@ func (m *Manager) setDesiredLocked(d Desired) error {
 	d.ManageDesync = d.ManageDesync || prev.ManageDesync
 	d.WarpTransport = prev.WarpTransport
 	d.WarpNativeIface = prev.WarpNativeIface
+	d.WarpNativeProfile = prev.WarpNativeProfile
 	if d.WarpTransport == WarpAWG && d.OnDown == OnDownBlock {
 		return ErrAWGBlockUnsupported
 	}
@@ -374,8 +377,8 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		st.Desync = []string{}
 	}
 	want := Build(d, m.Cfg.Ifaces)
-	legacyAWG := d.WarpTransport == WarpAWG && d.WarpNativeIface == ""
-	unavailableAWG := legacyAWG && m.AWG == nil || d.WarpNativeIface != "" && d.WarpNativeIface != m.Cfg.WarpNativeIface
+	entwareAWG := d.WarpTransport == WarpAWG && d.WarpNativeIface == ""
+	unavailableAWG := entwareAWG && m.AWG == nil || d.WarpNativeIface != "" && d.WarpNativeIface != m.Cfg.WarpNativeIface
 	if d.WarpTransport == WarpAWG {
 		iface := d.WarpNativeIface
 		if iface == "" {
@@ -421,7 +424,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		}
 	}
 	var awgErr error
-	if legacyAWG && m.AWG != nil {
+	if entwareAWG && m.AWG != nil {
 		awgErr = m.AWG.Set(ctx, warpNames(want, conflicts), d.OnDown == OnDownBlock)
 	}
 	for i, op := range ops {
@@ -444,8 +447,8 @@ func (m *Manager) Reconcile(ctx context.Context) {
 		fail(awgErr)
 		return
 	}
-	if m.AWG != nil && d.WarpTransport != WarpAWG {
-		if err := m.AWG.Set(ctx, nil, false); err != nil {
+	if !entwareAWG && m.CleanupInactiveAWG != nil {
+		if err := m.CleanupInactiveAWG(ctx); err != nil {
 			fail(err)
 			return
 		}

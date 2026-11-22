@@ -79,6 +79,11 @@ func (a *Adapter) Preflight(ctx context.Context) error {
 	if _, err := a.profile(); err != nil {
 		return err
 	}
+	return a.PreflightDevice(ctx)
+}
+
+// PreflightDevice also supports the first transition before a profile exists.
+func (a *Adapter) PreflightDevice(ctx context.Context) error {
 	_, err := a.driver.ActionWithInput(ctx, "check", "")
 	return err
 }
@@ -126,6 +131,9 @@ func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 		"transport": "amneziawg",
 		"rx_bytes":  kv["traffic.rx_bytes"],
 		"tx_bytes":  kv["traffic.tx_bytes"],
+	}
+	if handshake, err := strconv.ParseInt(kv["tunnel.handshake_unix"], 10, 64); err == nil && handshake > 0 {
+		info.Detail["handshake_unix"] = strconv.FormatInt(handshake, 10)
 	}
 	return info, nil
 }

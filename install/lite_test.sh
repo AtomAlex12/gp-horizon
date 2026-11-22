@@ -32,7 +32,7 @@ ssh-keygen -q -t ed25519 -N "" -C "test release key" -f "$ROOT/key"
 printf 'release@nuxk-horizon namespaces="nuxk-release" %s\n' "$(cut -d' ' -f1,2 "$ROOT/key.pub")" >"$ROOT/signers"
 
 # --- a release, as `make release` lays it out and release.yml signs it -------------------
-release() { # release VERSION [broken] — broken: an agent that never answers
+release() { # release VERSION [broken] [SCOUT_VERSION]
     v=$1
     rm -rf "${REL:?}"/*
     cat >"$REL/nuxk-core-x86_64" <<EOF
@@ -66,6 +66,9 @@ EOF
     mkdir -p "$ROOT/web/assets" && echo "<!doctype html><title>nuxk $v</title>" >"$ROOT/web/index.html" && echo 1 >"$ROOT/web/assets/app.js"
     tar -C "$ROOT/web" -czf "$REL/nuxk-web-lite-$v.tar.gz" .
     echo "fake ipk" >"$REL/usque-keenetic-x86_64.ipk"
+    if [ -n "${3:-}" ]; then
+        printf '#!/bin/sh\n[ "$1" = version ] || exit 1\necho %s\n' "$3" >"$REL/warpscout-x86_64"
+    fi
     printf 'version %s\ncommit abc123\n' "$v" >"$REL/BUILD"
     (cd "$REL" && sha256sum -- * >SHA256SUMS && ssh-keygen -Y sign -f "$ROOT/key" -n nuxk-release SHA256SUMS 2>/dev/null)
 }
@@ -104,11 +107,11 @@ install) shift; for p in "\$@"; do case "\$p" in --*) continue ;; esac; echo "In
   *.ipk)
     [ "\$(cat "\$p")" = "fake ipk" ] || exit 1
     echo "usque-keenetic - 0.4.0" >>"$STATE"
-    mkdir -p "$NUXK_ROOT/opt/etc/usque" "$NUXK_ROOT/opt/etc/init.d"; echo 'IFACE="opkgtun0"' >"$NUXK_ROOT/opt/etc/usque/usque.conf"
-    printf '#!/bin/sh\n[ "\$1" = info ] && { echo "service.running 1"; echo "tunnel.state connected"; }\ntrue\n' >"$NUXK_ROOT/opt/etc/init.d/S51usque"
-    chmod +x "$NUXK_ROOT/opt/etc/init.d/S51usque"; continue ;;
+    mkdir -p "\$NUXK_ROOT/opt/etc/usque" "\$NUXK_ROOT/opt/etc/init.d"; echo 'IFACE="opkgtun0"' >"\$NUXK_ROOT/opt/etc/usque/usque.conf"
+    printf '#!/bin/sh\n[ "\$1" = info ] && { echo "service.running 1"; echo "tunnel.state connected"; }\ntrue\n' >"\$NUXK_ROOT/opt/etc/init.d/S51usque"
+    chmod +x "\$NUXK_ROOT/opt/etc/init.d/S51usque"; continue ;;
   nfqws2-keenetic)
-    mkdir -p "$NUXK_ROOT/opt/etc/init.d"; printf '#!/bin/sh\necho stock \$1\n' >"$NUXK_ROOT/opt/etc/init.d/S51nfqws2"; chmod +x "$NUXK_ROOT/opt/etc/init.d/S51nfqws2" ;;
+    mkdir -p "\$NUXK_ROOT/opt/etc/init.d"; printf '#!/bin/sh\necho stock \$1\n' >"\$NUXK_ROOT/opt/etc/init.d/S51nfqws2"; chmod +x "\$NUXK_ROOT/opt/etc/init.d/S51nfqws2" ;;
   esac
   echo "\$p - 1.0-test" >>"$STATE"; done ;;
 esac
@@ -129,14 +132,23 @@ case "\$2" in
 "system configuration save") echo saved >>"$ROOT/ndm.saved" ;;
 esac
 EOF
-printf '#!/bin/sh\necho "5: br0    inet 192.168.9.1/24 brd 192.168.9.255 scope global br0"\n' >"$BIN/ip"
+cat >"$BIN/ip" <<EOF
+#!/bin/sh
+case "\$*" in
+-V) grep -q '^ip-full ' "$STATE" || exit 1; echo 'ip utility, iproute2-test' ;;
+"link show dev awg0") [ -f "$ROOT/awg0.occupied" ] ;;
+*) echo "5: br0    inet 192.168.9.1/24 brd 192.168.9.255 scope global br0" ;;
+esac
+EOF
+printf '#!/bin/sh\nexit 0\n' >"$BIN/iptables"
+printf '#!/bin/sh\nexit 0\n' >"$BIN/ipset"
 printf '#!/bin/sh\nfor m in nfnetlink_queue xt_NFQUEUE xt_connbytes xt_multiport; do echo "$m 1 0"; done\n' >"$BIN/lsmod"
 # curl: the real one for file://; the agent's healthz (not a broken one's) and
 # the router's RCI answer here
 cat >"$BIN/curl" <<EOF
 #!/bin/sh
 case "\$*" in
-*/api/v1/healthz*) grep -q BROKEN "$NUXK_ROOT/opt/usr/bin/nuxk-core" 2>/dev/null && exit 7; echo '{"status":"ok"}'; exit 0 ;;
+*/api/v1/healthz*) grep -q BROKEN "\$NUXK_ROOT/opt/usr/bin/nuxk-core" 2>/dev/null && exit 7; echo '{"status":"ok"}'; exit 0 ;;
 *:79/rci/*) echo "\$*" >>"$ROOT/rci.log"; echo '{}'; exit 0 ;;
 esac
 exec "$REAL_CURL" "\$@"
@@ -164,7 +176,14 @@ f() { echo "$NUXK_ROOT$1"; }
 SH="${SH:-sh}" # the shell under test: SH="busybox sh" is the router's
 lite() { $SH "$LITE" "$@" >"$ROOT/out" 2>&1; }
 
-release 0.3.0
+resign() { (cd "$REL" && rm -f SHA256SUMS SHA256SUMS.sig &&
+    sha256sum -- * >SHA256SUMS && ssh-keygen -Y sign -f "$ROOT/key" -n nuxk-release SHA256SUMS 2>/dev/null); }
+
+SCOUT=$(f /opt/libexec/nuxk/warpscout)
+SCOUT_ASSET=warpscout-x86_64
+scout_version() { if [ -x "$SCOUT" ]; then "$SCOUT" version; else echo absent; fi; }
+
+release 0.3.0 '' 0.16.0
 
 # 1. a file that isn't the release's: refused before anything is written
 cp "$REL/nuxk-core-x86_64" "$ROOT/good"
@@ -179,6 +198,7 @@ cp "$ROOT/good" "$REL/nuxk-core-x86_64"
 lite --yes || { cat "$ROOT/out"; exit 1; }
 [ -n "${SHOW:-}" ] && cat "$ROOT/out" # SHOW=1: what a person sees
 check "installed agent" "$("$(f /opt/usr/bin/nuxk-core)" -version)" "nuxk-core 0.3.0 abc123"
+check "install: WARPSCOUT ships with the agent" "$(scout_version)" "0.16.0"
 check "deps installed" "$(has "$ROOT/opkg.log" 'install ca-certificates ipset')" "1"
 check "nfqws2 feed" "$(has "$(f /opt/etc/opkg/nfqws2-keenetic.conf)" 'nfqws2-keenetic https://nfqws.github.io')" "1"
 check "web unpacked" "$(has "$(f /opt/share/www/nuxk/index.html)" 'nuxk 0.3.0')" "1"
@@ -252,10 +272,15 @@ nuxk() { $SH "$(f /opt/bin/nuxk)" "$@" >"$ROOT/out" 2>&1; }
 RUN="$ROOT/update-run"
 panel() { NUXK_STATUS=$RUN NUXK_FROM=$1 NUXK_STARTED=1700000000 nuxk update --yes; }
 agent() { "$(f /opt/usr/bin/nuxk-core)" -version | cut -d' ' -f2; }
-release 0.3.1
+SCOUT_STATE=$(f /opt/etc/nuxk/warpscout)
+mkdir -p "$SCOUT_STATE"
+printf 'local profile\n' >"$SCOUT_STATE/profile"
+release 0.3.1 '' 0.16.1
 panel 0.3.0 || { cat "$ROOT/out"; exit 1; }
 [ -n "${SHOW:-}" ] && cat "$ROOT/out"
 check "update: new agent" "$(agent)" "0.3.1"
+check "update: ships target WARPSCOUT" "$(scout_version)" "0.16.1"
+check "update: WARPSCOUT state kept" "$(cat "$SCOUT_STATE/profile")" "local profile"
 check "update: signature checked" "$(has "$ROOT/out" 'подпись релиза ✓')" "1"
 check "update: the old version kept" "$("$(f /opt/var/lib/nuxk/prev/nuxk-core)" -version)" "nuxk-core 0.3.0 abc123"
 check "update: the old web kept" "$(has "$(f /opt/var/lib/nuxk/prev/web/index.html)" 'nuxk 0.3.0')" "1"
@@ -298,21 +323,24 @@ check "older release: left alone" "$(has "$ROOT/out" 'новее последн�
 # 9. nuxk rollback: the version kept aside comes back (offline)
 NUXK_BASE_URL=file:///nonexistent nuxk rollback --yes || { cat "$ROOT/out"; exit 1; }
 check "rollback: old agent" "$(agent)" "0.3.0"
+check "rollback: restores matching WARPSCOUT" "$(scout_version)" "0.16.0"
 check "rollback: old web" "$(has "$(f /opt/share/www/nuxk/index.html)" 'nuxk 0.3.0')" "1"
 check "rollback: the command stays new" "$(has "$(f /opt/bin/nuxk)" 'VERSION="0.3.1"')" "1"
 check "rollback: old xray adapter" "$(has "$(f /opt/etc/init.d/S52xray-nuxk)" '# release 0.3.0')" "1"
 check "rollback: old SmartDNS adapter" "$(has "$(f /opt/etc/init.d/S53smartdns-nuxk)" '# release 0.3.0')" "1"
 check "rollback: previous AWG driver restored" "$(has "$(f /opt/libexec/nuxk/warp-awg-device)" '# release 0.3.0')" "1"
 check "rollback: nuxk DNS out of the DNS proxy first" "$(has "$ROOT/rci.log" '"parse":"no ip name-server 192.168.9.1:53053"')" "1"
-release 0.3.1
+release 0.3.1 '' 0.16.1
 nuxk update --yes || { cat "$ROOT/out"; exit 1; }
 check "and forward again" "$(agent)" "0.3.1"
 
 # 10. a new version that won't answer: the old one back by itself
-release 0.3.2 broken
+release 0.3.2 broken 0.16.2
 panel 0.3.1 && check "broken: fails" "exit 0" "exit 1"
 [ -n "${SHOW:-}" ] && cat "$ROOT/out"
 check "broken: rolled back" "$(agent)" "0.3.1"
+check "broken: rolls WARPSCOUT back too" "$(scout_version)" "0.16.1"
+check "broken: WARPSCOUT state kept" "$(cat "$SCOUT_STATE/profile")" "local profile"
 check "broken: old web back" "$(has "$(f /opt/share/www/nuxk/index.html)" 'nuxk 0.3.1')" "1"
 check "broken: says so" "$(has "$ROOT/out" 'Вернул прежнюю версию 0.3.1')" "1"
 check "broken: the panel sees it rolled back" "$(sed -n 's/^state //p' "$RUN")/$(sed -n 's/^to //p' "$RUN")" "rolled_back/0.3.2"
@@ -335,6 +363,8 @@ check "status: running" "$(has "$ROOT/out" '0.3.1 · работает')" "1"
 : >"$ROOT/rci.log"
 $SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; exit 1; }
 check "uninstall: agent gone" "$(ls "$(f /opt/usr/bin)" | wc -l | tr -d ' ')" "0"
+check "uninstall: managed WARPSCOUT gone" "$(scout_version)" "absent"
+check "uninstall: WARPSCOUT state aside" "$(cat "$(f /opt/etc/nuxk.removed/warpscout/profile)")" "local profile"
 check "uninstall: the kept version gone" "$([ -e "$(f /opt/var/lib/nuxk/prev)" ] && echo left || echo gone)" "gone"
 check "uninstall: command gone" "$([ -e "$(f /opt/bin/nuxk)" ] && echo left || echo gone)" "gone"
 check "uninstall: config aside" "$(has "$(f /opt/etc/nuxk.removed/nuxk.conf)" 'API_TOKEN')" "1"
@@ -390,6 +420,185 @@ check "warp, no interface: said so" "$(has "$ROOT/out" 'интерфейса Opk
 echo usque >"$ROOT/ndm/OpkgTun0"
 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1
 check "warp, interface back: already there" "$(has "$ROOT/out" 'WARP уже стоит')" "1"
+
+# 17. installing Horizon's own AWG does not restart or select a tunnel.
+# The fixture represents the TUN character-device prerequisite only.
+if [ -c /dev/null ] && command -v ln >/dev/null 2>&1; then
+    AWG=$(f /opt/libexec/nuxk/amneziawg)
+    AWG_ASSET=nuxk-awg-x86_64.tar.gz
+    AWG_FILES=$ROOT/awg-bundle
+    mkdir -p "$AWG_FILES" "$(f /dev/net)"
+    printf '#!/bin/sh\n[ "$1" = --version ] && echo "amneziawg-go fixture"\n' >"$AWG_FILES/amneziawg-go"
+    printf '#!/bin/sh\n[ "$1" = --version ] && echo "amneziawg-tools fixture"\n' >"$AWG_FILES/awg"
+    chmod 755 "$AWG_FILES/"*
+    release 0.3.4
+    if [ -n "${AWG_TEST_PACKAGE:-}" ]; then
+        cp "$AWG_TEST_PACKAGE" "$REL/$AWG_ASSET"
+        echo "AWG fixture archive SHA-256: $(sha256sum "$REL/$AWG_ASSET" | awk '{print $1}')"
+    else
+        tar -C "$AWG_FILES" -czf "$REL/$AWG_ASSET" amneziawg-go awg
+    fi
+    resign
+    [ "$(agent)" = 0.3.4 ] || exit 1
+    NUXK_VERSION=0.3.4 lite awg --yes && check "awg, missing TUN: fails" "exit 0" "exit 1"
+    check "awg, missing TUN: says why" "$(has "$ROOT/out" '/dev/net/tun')" "1"
+    check "awg, missing TUN: no pair" "$([ -e "$AWG" ] && echo present || echo absent)" "absent"
+    if ln -s /dev/null "$(f /dev/net/tun)" && [ -c "$(f /dev/net/tun)" ]; then
+        NUXK_VERSION=0.3.3 lite awg --yes && check "awg, wrong release: fails" "exit 0" "exit 1"
+        check "awg, wrong release: says why" "$(has "$ROOT/out" 'версия пакета должна совпадать')" "1"
+        check "awg, wrong release: no pair" "$([ -e "$AWG" ] && echo present || echo absent)" "absent"
+        touch "$ROOT/awg0.occupied"
+        NUXK_VERSION=0.3.4 lite awg --yes && check "awg, occupied interface: fails" "exit 0" "exit 1"
+        check "awg, occupied interface: says why" "$(has "$ROOT/out" 'awg0 занят')" "1"
+        rm -f "$ROOT/awg0.occupied"
+        cp "$REL/$AWG_ASSET" "$ROOT/awg-clean.tar.gz"
+        printf 'corrupt' >>"$REL/$AWG_ASSET"
+        NUXK_VERSION=0.3.4 lite awg --yes && check "awg, wrong hash: fails" "exit 0" "exit 1"
+        check "awg, wrong hash: says why" "$(has "$ROOT/out" 'не совпал с SHA256SUMS')" "1"
+        cp "$ROOT/awg-clean.tar.gz" "$REL/$AWG_ASSET"
+        "$PY" -c 'import sys,tarfile; t=tarfile.open(sys.argv[1],"w:gz"); t.add(sys.argv[2],arcname="amneziawg-go"); i=tarfile.TarInfo("awg"); i.type=tarfile.SYMTYPE; i.linkname="/bin/sh"; t.addfile(i); t.close()' "$REL/$AWG_ASSET" "$AWG_FILES/amneziawg-go"
+        resign
+        NUXK_VERSION=0.3.4 lite awg --yes && check "awg, linked member: fails" "exit 0" "exit 1"
+        check "awg, linked member: no pair" "$([ -e "$AWG" ] && echo present || echo absent)" "absent"
+        cp "$ROOT/awg-clean.tar.gz" "$REL/$AWG_ASSET"
+        resign
+        rm "$REL/SHA256SUMS.sig"
+        NUXK_VERSION=0.3.4 lite awg --yes && check "awg, unsigned release: fails" "exit 0" "exit 1"
+        check "awg, unsigned release: no pair" "$([ -e "$AWG" ] && echo present || echo absent)" "absent"
+        resign
+        mkdir "$AWG"
+        printf 'existing\n' >"$AWG/awg"
+        NUXK_VERSION=0.3.4 lite awg --yes && check "awg, existing unowned pair: fails" "exit 0" "exit 1"
+        check "awg, existing unowned pair: untouched" "$(cat "$AWG/awg")" existing
+        rm "$AWG/awg"
+        rmdir "$AWG"
+        # A restart would rewrite .env. USQUE must still be byte-identical.
+        touch "$(f /opt/var/run/nuxk.running.env)"
+        echo keep >"$(f /opt/var/run/nuxk.running.env)"
+        usque_before=$(sha256sum "$(f /opt/etc/init.d/S51usque)")
+        conf_before=$(sha256sum "$(f /opt/etc/nuxk/nuxk.conf)")
+        : >"$ROOT/opkg.log"
+        NUXK_VERSION=0.3.4 NUXK_STATUS="$ROOT/awg-install-status" NUXK_TASK=awg lite awg --yes ||
+            { cat "$ROOT/out"; check "awg install" failed installed; }
+        check "awg: both binaries published" "$([ -x "$AWG/amneziawg-go" ] && [ -x "$AWG/awg" ] && echo yes)" "yes"
+        for binary in amneziawg-go awg; do
+            expected=$(tar -xzOf "$ROOT/awg-clean.tar.gz" "$binary" | sha256sum | awk '{print $1}')
+            actual=$(sha256sum "$AWG/$binary" 2>/dev/null | awk '{print $1}')
+            check "awg: $binary payload unchanged" "$actual" "$expected"
+        done
+        check "awg: the panel sees it done" "$(sed -n 's/^state //p' "$ROOT/awg-install-status")" "done"
+        check "awg: installed ip-full" "$(has "$ROOT/opkg.log" '^opkg install ip-full$')" "1"
+        check "awg: agent untouched" "$(cat "$(f /opt/var/run/nuxk.running.env)")" "keep"
+        check "awg: USQUE untouched" "$(sha256sum "$(f /opt/etc/init.d/S51usque)")" "$usque_before"
+        check "awg: routing config untouched" "$(sha256sum "$(f /opt/etc/nuxk/nuxk.conf)")" "$conf_before"
+        check "awg: global paths untouched" "$([ ! -e "$(f /opt/bin/awg)" ] && [ ! -e "$(f /opt/bin/amneziawg-go)" ] && echo yes)" "yes"
+        NUXK_BASE_URL=file:///nonexistent lite awg --yes || { cat "$ROOT/out"; check "awg repeat offline" failed installed; }
+        check "awg: repeat leaves dependency install alone" "$(has "$ROOT/opkg.log" '^opkg install ip-full$')" "1"
+    fi
+fi
+
+check "legacy install: releases without WARPSCOUT still work" "$(agent)/$(scout_version)" "0.3.4/absent"
+release 0.3.4 '' 0.16.0
+lite scout --yes || { cat "$ROOT/out"; exit 1; }
+release 0.3.5 '' 0.16.1
+printf 'tampered' >>"$REL/$SCOUT_ASSET"
+nuxk update --yes && check "scout update: wrong hash refused" "exit 0" "exit 1"
+check "scout update: identifies the checksum mismatch" "$(has "$ROOT/out" 'хеш warpscout-x86_64 не совпал')" "1"
+check "scout update: wrong hash leaves Horizon intact" "$(agent)/$(scout_version)" "0.3.4/0.16.0"
+release 0.3.5 '' 0.16.1
+printf '#!/bin/sh\necho 0.16.1\nexit 1\n' >"$REL/$SCOUT_ASSET"
+resign
+nuxk update --yes && check "scout update: nonfunctional binary refused" "exit 0" "exit 1"
+check "scout update: identifies activation preflight failure" "$(has "$ROOT/out" 'WARPSCOUT не запускается')" "1"
+check "scout update: preflight failure leaves Horizon intact" "$(agent)/$(scout_version)" "0.3.4/0.16.0"
+rm -f "$SCOUT"
+release 0.3.5 broken 0.16.1
+nuxk update --yes && check "scout update: unhealthy agent refused" "exit 0" "exit 1"
+check "scout update: rolls back to a release without WARPSCOUT" "$(agent)/$(scout_version)" "0.3.4/absent"
+release 0.3.4 '' 0.16.1
+lite --yes || { cat "$ROOT/out"; exit 1; }
+check "scout reinstall: fills a missing bundled binary" "$(agent)/$(scout_version)" "0.3.4/0.16.1"
+rm -f "$SCOUT"
+cat >"$REL/$SCOUT_ASSET" <<'EOF'
+#!/bin/sh
+[ "$1" = version ] || exit 1
+echo 0.16.1
+EOF
+resign
+scout_init_before=$(sha256sum "$(f /opt/var/run/nuxk.running.env)")
+NUXK_STATUS="$ROOT/scout-install-status" NUXK_TASK=scout lite scout --yes ||
+    { cat "$ROOT/out"; check "scout install" failed installed; }
+check "scout: verifies and installs the pinned binary" "$("$SCOUT" version)" "0.16.1"
+check "scout: the panel sees it done" "$(sed -n 's/^state //p' "$ROOT/scout-install-status")" "done"
+check "scout: agent untouched" "$(sha256sum "$(f /opt/var/run/nuxk.running.env)")" "$scout_init_before"
+NUXK_BASE_URL=file:///nonexistent lite scout --yes ||
+    { cat "$ROOT/out"; check "scout repeat offline" failed installed; }
+
+if [ -f "$ROOT/awg-clean.tar.gz" ]; then
+    bundle_release() {
+        release "$1" '' 0.16.1
+        cp "$ROOT/awg-clean.tar.gz" "$REL/$AWG_ASSET"
+        resign
+    }
+    awg_version() {
+        if [ -x "$AWG/amneziawg-go" ] && [ -x "$AWG/awg" ]; then cat "$AWG/.release"; else echo absent; fi
+    }
+    release 0.3.5 '' 0.16.1
+    panel 0.3.4 || { cat "$ROOT/out"; exit 1; }
+    check "historical update keeps installed AWG" "$(agent)/$(awg_version)" "0.3.5/0.3.4"
+
+    # A missing bundle is repaired by update. The existing transport and profile stay in place.
+    mv "$AWG" "$ROOT/awg-old"
+    WARP_PROFILE=$(f /opt/etc/nuxk/warp-awg.conf)
+    WARP_PLANE=$(f /opt/etc/nuxk/plane.json)
+    printf 'local WARP profile\n' >"$WARP_PROFILE"
+    printf '{"on_down":"direct","lists":[],"warp_transport":"usque"}\n' >"$WARP_PLANE"
+    transport_before=$(sha256sum "$WARP_PROFILE" "$WARP_PLANE" "$(f /opt/etc/init.d/S51usque)" "$C")
+    bundle_release 0.3.6
+    printf 'corrupt' >>"$REL/$AWG_ASSET"
+    panel 0.3.5 || { cat "$ROOT/out"; check "update: AWG hash failure isolated" failed continued; }
+    check "update: missing AWG checksum failure leaves Horizon and Scout usable" "$(agent)/$(scout_version)/$(awg_version)" "0.3.6/0.16.1/absent"
+    check "update: panel sees Horizon done and AWG retry available" "$(sed -n 's/^state //p' "$RUN")/$(has "$RUN" 'nuxk awg')" "done/1"
+    cp "$ROOT/awg-clean.tar.gz" "$REL/$AWG_ASSET"
+    lite awg --yes || { cat "$ROOT/out"; check "update: pinned AWG retry" failed installed; }
+    check "update: AWG can be retried at installed release" "$(awg_version)" "0.3.6"
+    check "update and repair keep transport and profile" "$(sha256sum "$WARP_PROFILE" "$WARP_PLANE" "$(f /opt/etc/init.d/S51usque)" "$C")" "$transport_before"
+
+    mv "$AWG" "$ROOT/awg-repaired"
+    bundle_release 0.3.7
+    panel 0.3.6 || { cat "$ROOT/out"; check "update: automatic AWG" failed installed; }
+    check "update: installs the missing AWG automatically" "$(agent)/$(awg_version)" "0.3.7/0.3.7"
+    installed_awg=$(sha256sum "$AWG/amneziawg-go" "$AWG/awg" "$AWG/.release" 2>/dev/null || :)
+    bundle_release 0.3.8
+    rm "$SCOUT"
+    printf 'corrupt' >>"$REL/$SCOUT_ASSET"
+    panel 0.3.7 || { cat "$ROOT/out"; check "update: missing Scout hash failure isolated" failed continued; }
+    check "update: missing Scout checksum failure leaves Horizon usable" "$(agent)/$(scout_version)" "0.3.8/absent"
+    check "update: existing AWG stays byte-identical" "$(sha256sum "$AWG/amneziawg-go" "$AWG/awg" "$AWG/.release" 2>/dev/null || :)" "$installed_awg"
+    check "update: panel sees Horizon done and Scout retry available" "$(sed -n 's/^state //p' "$RUN")/$(has "$RUN" 'nuxk scout')" "done/1"
+    bundle_release 0.3.8
+    lite scout --yes || { cat "$ROOT/out"; check "update: pinned Scout retry" failed installed; }
+    check "update: Scout can be retried at installed release" "$(scout_version)" "0.16.1"
+
+    (
+        # Independent fresh router with no existing release verifier.
+        NUXK_ROOT="$ROOT/fresh-router"
+        SCOUT=$(f /opt/libexec/nuxk/warpscout)
+        AWG=$(f /opt/libexec/nuxk/amneziawg)
+        mkdir -p "$(f /dev/net)"
+        ln -s /dev/null "$(f /dev/net/tun)"
+        bundle_release 0.3.9
+        NUXK_STATUS="$RUN" lite --yes || { cat "$ROOT/out"; exit 1; }
+        [ "$(agent)/$(scout_version)/$(awg_version)" = "0.3.9/0.16.1/0.3.9" ] || exit 1
+        for binary in amneziawg-go awg; do
+            expected=$(tar -xzOf "$ROOT/awg-clean.tar.gz" "$binary" | sha256sum | awk '{print $1}')
+            actual=$(sha256sum "$AWG/$binary" | awk '{print $1}')
+            [ "$actual" = "$expected" ] || exit 1
+        done
+        [ "$(sed -n 's/^state //p' "$RUN")" = done ]
+    ) && check "fresh install: both verified components ship by default" installed installed ||
+        check "fresh install: both verified components ship by default" failed installed
+fi
 
 [ "$fail" = 0 ] && echo "all lite installer tests passed"
 exit "$fail"
