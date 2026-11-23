@@ -3,7 +3,7 @@ name: ci
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, codex/keenetic-wg-export-test]
   pull_request:
   workflow_dispatch:
 
@@ -92,3 +92,42 @@ jobs:
 
   # release bundles on tag: see .github/workflows/release.yml (`make release`);
   # opkg packages are wired after nuxk-plane.
+
+
+  router-branch:
+    if: github.ref == 'refs/heads/codex/keenetic-wg-export-test'
+    needs: [core, web, install, controller, version]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuxk-core
+          path: payload
+      - uses: actions/download-artifact@v4
+        with:
+          name: nuxk-web
+          path: web
+      - name: Package the router test build
+        run: |
+          make scout-release OUT="$PWD/scout"
+          cp scout/warpscout-aarch64 scout/warpscout-mipsel scout/warpscout-mips scout/warpscout-x86_64 scout/warpscout-notices.tar.gz payload/
+          cp engines/nuxk-amneziawg/warp-awg-device payload/
+          cp install/router-branch-update.sh payload/update.sh
+          tar -C web/dist-lite -czf payload/nuxk-web-lite.tar.gz .
+          (
+            cd engines/nuxk-usque/scripts
+            awk 'FNR==1 && NR!=1 {next} {print}' init.d/entware-head network usque init.d/_shared init.d/entware-tail
+          ) > payload/S51usque
+          sh -n payload/update.sh
+          sh -n payload/S51usque
+          (cd payload && sha256sum -- * > SHA256SUMS)
+          tar -C payload -czf nuxk-keenetic-test.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nuxk-keenetic-test
+          path: nuxk-keenetic-test.tar.gz
+          if-no-files-found: error
