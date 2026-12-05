@@ -154,6 +154,10 @@ route_table=28278
 route_priority=28278
 route_mark=0x3a4e0000
 route_set=NUXK_WARP_AWG4
+bypass_set=NUXK_HORIZON_BYPASS
+bypass_capacity=4096
+selected_set=NUXK_HORIZON_SELECTED
+selection_mode_set=NUXK_HORIZON_AWG_MODE
 
 addrtype_loaded() {
     grep -qx addrtype /proc/net/ip_tables_matches 2>/dev/null
@@ -196,9 +200,52 @@ route_check() {
 }
 
 rule_match() {
-    iptables -w -t mangle "$1" PREROUTING -m set --match-set "$route_set" dst \
-        -m mark --mark "$2/0xffffffff" -m addrtype ! --dst-type LOCAL ! -i "$iface" \
-        -j MARK --set-xmark "$route_mark/0xffffffff"
+    local mark="$2" variant="${3:-legacy}"
+    set -- "$1" PREROUTING -m set --match-set "$route_set" dst
+    if [ "$variant" != selected ]; then
+        set -- "$@" -m mark --mark "$mark/0xffffffff"
+    fi
+    set -- "$@" -m addrtype ! --dst-type LOCAL ! -i "$iface"
+    case "$variant" in
+        policy)
+            set -- "$@" -m set ! --match-set "$bypass_set" src \
+                -m set ! --match-set "$selection_mode_set" dst
+            ;;
+        selected)
+            # The MAC remains visible at ingress even before Keenetic assigns
+            # the mark for the selected native policy.
+            set -- "$@" -m set --match-set "$selection_mode_set" dst \
+                -m set --match-set "$selected_set" src
+            ;;
+        guarded) set -- "$@" -m set ! --match-set "$bypass_set" src ;;
+    esac
+    iptables -w -t mangle "$@" -j MARK --set-xmark "$route_mark/0xffffffff"
+}
+
+route_rule_variant() {
+    local sets
+    if ipset create "$bypass_set" hash:mac maxelem "$bypass_capacity" -exist 2>/dev/null; then
+        if ipset create "$selection_mode_set" hash:net family inet maxelem 2 -exist 2>/dev/null; then
+            ipset create "$selected_set" hash:mac maxelem "$bypass_capacity" -exist ||
+                die "Маршрутизация WARP: не удалось подключить список допуска Horizon"
+            printf '%s\n' policy
+            return 0
+        fi
+        # A kernel without hash:net can still use the old bypass guard.
+        sets=$(ipset list -n) || return 1
+        if printf '%s\n' "$sets" | grep -Fxq -e "$selection_mode_set" -e "$selected_set"; then
+            die "Маршрутизация WARP: не удалось подключить режим отбора Horizon"
+        fi
+        printf '%s\n' guarded
+        return 0
+    fi
+    # Older kernels can run WARP alone. An existing set must never be
+    # bypassed when its type or availability cannot be confirmed.
+    sets=$(ipset list -n) || return 1
+    if printf '%s\n' "$sets" | grep -Fxq -e "$bypass_set" -e "$selection_mode_set" -e "$selected_set"; then
+        die "Маршрутизация WARP: не удалось подключить наборы устройств Horizon"
+    fi
+    printf '%s\n' legacy
 }
 
 rule_nat() {
@@ -209,6 +256,7 @@ rule_nat() {
 route_enable() {
     read -r policy || return 1
     route_check && require_addrtype || return 1
+    use_guard=$(route_rule_variant) || return 1
     case "$policy" in
         block)
             ip -4 route replace blackhole default metric 32767 table "$route_table" || return 1
@@ -229,10 +277,21 @@ route_enable() {
         ip -4 rule add pref "$route_priority" fwmark "$route_mark/0xffffffff" table "$route_table" || return 1
     fi
     rule_nat -C 2>/dev/null || rule_nat -A || return 1
-    # Apply only to unmarked traffic and the standard Keenetic LAN policy.
-    # Preserve marks already assigned by DNS routes and other policies.
+    if [ "$use_guard" = policy ]; then
+        rule_match -C "" selected 2>/dev/null || rule_match -A "" selected || return 1
+    fi
+    # Outside the common policy, keep the old routing of unmarked traffic
+    # and the standard Keenetic LAN policy.
     for mark in 0x0 0xffffaaa; do
-        rule_match -C "$mark" 2>/dev/null || rule_match -A "$mark" || return 1
+        rule_match -C "$mark" "$use_guard" 2>/dev/null || rule_match -A "$mark" "$use_guard" || return 1
+        if [ "$use_guard" != legacy ]; then
+            for old_guard in legacy guarded; do
+                [ "$old_guard" != "$use_guard" ] || continue
+                while rule_match -C "$mark" "$old_guard" 2>/dev/null; do
+                    rule_match -D "$mark" "$old_guard" || return 1
+                done
+            done
+        fi
     done
     if link_exists; then
         ip -4 route get 198.51.100.1 mark "$route_mark" | grep -q " dev $iface " || return 1
@@ -241,10 +300,15 @@ route_enable() {
 
 route_disable() {
     route_check || return 1
+    while rule_match -C "" selected 2>/dev/null; do
+        rule_match -D "" selected || return 1
+    done
     for mark in 0x0 0xffffaaa; do
-        if rule_match -C "$mark" 2>/dev/null; then
-            rule_match -D "$mark" || return 1
-        fi
+        for variant in policy guarded legacy; do
+            while rule_match -C "$mark" "$variant" 2>/dev/null; do
+                rule_match -D "$mark" "$variant" || return 1
+            done
+        done
     done
     if rule_nat -C 2>/dev/null; then
         rule_nat -D || return 1

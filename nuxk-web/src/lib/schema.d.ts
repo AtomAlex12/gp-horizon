@@ -174,6 +174,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/nfqws2/devices": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["nfqwsDeviceScope"];
+        put: operations["setNfqwsDeviceScope"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/devices/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["horizonDevicePolicy"];
+        put: operations["setHorizonDevicePolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nfqws2/files": {
         parameters: {
             query?: never;
@@ -974,6 +1006,38 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        NfqwsDevicePolicy: {
+            /**
+             * @description Preserve the stock policy, limit processing to the listed clients, or exclude the listed clients respectively.
+             * @enum {string}
+             */
+            mode: "all" | "selected" | "excluded";
+            selected: string[];
+        };
+        NfqwsDeviceScope: components["schemas"]["NfqwsDevicePolicy"] & {
+            /** @description The saved policy could not be restored or verified. */
+            warning?: string;
+            devices: components["schemas"]["HorizonRegisteredDevice"][];
+        };
+        HorizonRegisteredDevice: {
+            id: string;
+            name: string;
+            ipv4?: string;
+        };
+        HorizonDevicePolicySelection: {
+            excluded: string[];
+        };
+        HorizonDevicePolicyUpdate: components["schemas"]["HorizonDevicePolicySelection"] & {
+            /** @description Group shown to the user before the change. A different router assignment returns 409. */
+            base_excluded?: string[];
+        };
+        HorizonDevicePolicy: components["schemas"]["HorizonDevicePolicySelection"] & {
+            /** @description Exclusions are a migration proposal derived from the NFQWS2-only policy. */
+            legacy?: boolean;
+            /** @description A policy change or restore could not be confirmed. */
+            warning?: string;
+            devices: components["schemas"]["HorizonRegisteredDevice"][];
+        };
         WarpScoutOptions: {
             /** @enum {string} */
             protocol?: "awg" | "wg" | "masque" | "masque-h2";
@@ -1056,6 +1120,8 @@ export interface components {
         WarpScoutStatus: {
             available: boolean;
             registered: boolean;
+            /** @description Firmware does not meet the WARPScout requirement */
+            unavailable_reason?: string;
             profiles: components["schemas"]["WarpScoutProfile"][];
             job: components["schemas"]["WarpScoutJob"] | null;
         };
@@ -1476,6 +1542,7 @@ export interface components {
         PlaneList: {
             name: string;
             mode: components["schemas"]["ListMode"];
+            /** @description May be empty for an existing WARP or VLESS list emptied in Keenetic. */
             domains: string[];
             /** @description manual | imported:<group> | preset:<id> */
             source?: string;
@@ -1483,6 +1550,8 @@ export interface components {
         PlaneDesired: {
             lists: components["schemas"]["PlaneList"][];
             on_down?: components["schemas"]["OnDown"];
+            /** @description Rebind or disable the managed WARP route. Omit to keep the current setting. */
+            warp_route_enabled?: boolean;
             /** @enum {string} */
             readonly warp_transport?: "usque" | "amneziawg";
             readonly warp_native_iface?: string;
@@ -1520,6 +1589,17 @@ export interface components {
             interface: string;
             domains: string[];
         };
+        PlaneScopedRoute: {
+            policy: string;
+            group_present: boolean;
+            domains: string[] | null;
+            routes: {
+                group: string;
+                interface: string;
+                auto: boolean;
+                index?: string;
+            }[] | null;
+        };
         PlaneStatus: {
             backend: string;
             /** @description PLANE_APPLY=1; false = plan only */
@@ -1537,6 +1617,8 @@ export interface components {
             conflicts?: components["schemas"]["PlaneConflict"][];
             foreign?: components["schemas"]["PlaneForeign"][];
             warnings?: string[];
+            warp_route?: components["schemas"]["PlaneScopedRoute"];
+            vless_route?: components["schemas"]["PlaneScopedRoute"];
             last_error?: string;
             checked_at?: number;
             applied_at?: number;
@@ -2111,6 +2193,164 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["WarpTransportStatus"];
                 };
+            };
+        };
+    };
+    nfqwsDeviceScope: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registered clients and the effective NFQWS2 selection */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NfqwsDeviceScope"];
+                };
+            };
+            /** @description Client inventory or policy is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    setNfqwsDeviceScope: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NfqwsDevicePolicy"];
+            };
+        };
+        responses: {
+            /** @description Applied and saved NFQWS2-only policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NfqwsDeviceScope"];
+                };
+            };
+            /** @description Invalid mode or device selection */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The requested policy could not be applied or the common Horizon policy controls the selection */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Policy persistence failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Client inventory or policy is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    horizonDevicePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registered clients and the common Horizon bypass policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HorizonDevicePolicy"];
+                };
+            };
+            /** @description Device policy is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    setHorizonDevicePolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HorizonDevicePolicyUpdate"];
+            };
+        };
+        responses: {
+            /** @description Applied and saved common device policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HorizonDevicePolicy"];
+                };
+            };
+            /** @description Invalid device selection */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A layer could not apply the requested bypass policy */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Policy persistence failed */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Device policy is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

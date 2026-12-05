@@ -66,6 +66,7 @@ type Desired struct {
 	WarpTransport     string             `json:"warp_transport,omitempty"`
 	WarpNativeIface   string             `json:"warp_native_iface,omitempty"`
 	WarpNativeProfile *NativeWarpProfile `json:"warp_native_profile,omitempty"`
+	WarpRouteEnabled  *bool              `json:"warp_route_enabled,omitempty"`
 	// ManageDesync: nuxk owns nfqws2's hostlist. Set once the first «DPI»
 	// list exists and kept from then on (so removing the last list clears
 	// the hostlist); until then the user's own nfqws2 list is never touched.
@@ -90,11 +91,13 @@ func Desync(d Desired, warp bool) []string {
 // Group is the firmware-side object nuxk wants for one mode: one group per
 // routed mode keeps the object count (and route count) tiny.
 type Group struct {
-	Name      string   `json:"name"`      // nuxk-<mode>
-	Mode      Mode     `json:"mode"`      //
-	Interface string   `json:"interface"` // route target
-	Block     bool     `json:"block"`     // on tunnel down: true = drop, false = go direct
-	Domains   []string `json:"domains"`   // normalised, deduplicated, subdomains folded
+	Name           string   `json:"name"`      // nuxk-<mode>
+	Mode           Mode     `json:"mode"`      //
+	Interface      string   `json:"interface"` // route target
+	Block          bool     `json:"block"`     // on tunnel down: true = drop, false = go direct
+	Domains        []string `json:"domains"`   // normalised, deduplicated, subdomains folded
+	routeDisabled  bool
+	preserveRoutes bool
 }
 
 // GroupPrefix marks objects nuxk owns. Everything else is the user's.
@@ -121,6 +124,9 @@ func Build(d Desired, ifaces map[Mode]string) []Group {
 			continue
 		}
 		out = append(out, Group{Name: GroupPrefix + string(m), Mode: m, Interface: iface, Block: d.OnDown == OnDownBlock, Domains: doms})
+		if m == ModeWarp {
+			out[len(out)-1].routeDisabled = d.WarpRouteEnabled != nil && !*d.WarpRouteEnabled
+		}
 	}
 	return out
 }
@@ -183,6 +189,9 @@ type Observed struct {
 	Routes []Route             // all dns-proxy routes
 	// Interfaces known to the firmware; nil = backend can't tell (no check).
 	Interfaces map[string]bool
+	// WarpPolicy is set only when Routes includes a successfully read
+	// Horizon policy, with no managed routes in the default policy.
+	WarpPolicy string
 }
 
 // Route is one dns-proxy route (group → interface).
@@ -294,9 +303,16 @@ func Plan(want []Group, obs Observed, v6deny bool) ([]Op, []Conflict) {
 		if len(doms) == 0 && !exists {
 			continue
 		}
+		if g.preserveRoutes {
+			continue
+		}
 		hasRoute := false
 		for _, r := range obs.Routes {
 			if r.Group != g.Name {
+				continue
+			}
+			if g.routeDisabled {
+				tail = append(tail, Op{Kind: OpDelRoute, Group: r.Group, Interface: r.Interface})
 				continue
 			}
 			if r.Interface == g.Interface && r.Auto != g.Block {
@@ -309,7 +325,7 @@ func Plan(want []Group, obs Observed, v6deny bool) ([]Op, []Conflict) {
 				tail = append(tail, Op{Kind: OpDelRoute, Group: r.Group, Interface: r.Interface})
 			}
 		}
-		if !hasRoute {
+		if !hasRoute && !g.routeDisabled {
 			ops = append(ops, Op{Kind: OpAddRoute, Group: g.Name, Interface: g.Interface, Block: g.Block})
 		}
 	}

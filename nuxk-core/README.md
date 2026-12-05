@@ -79,8 +79,8 @@ nuxk-vless → dns-proxy route → PLANE_IFACE_VLESS (OpkgTun1, xray)
           (the firmware routes only IPv4; clients fall back to it at once)
 ```
 
-- **Plan-only by default.** `PLANE_APPLY=1` lets it change the router;
-  otherwise `GET /api/v1/plane` shows the pending ops.
+- **Apply on router installations.** The installer writes `PLANE_APPLY=1` into a new
+  config. With `PLANE_APPLY=0`, `GET /api/v1/plane` shows the pending operations.
 - **Migration from the user's own lists without overlap.** A domain still in a
   routed user group is held back as a *conflict* until removed there.
 - **Order is the safety:** create/extend → routes → v6 rules → drop stale

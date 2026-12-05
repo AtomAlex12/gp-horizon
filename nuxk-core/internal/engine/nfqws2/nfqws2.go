@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"nuxk.dev/horizon/core/internal/engine"
 )
@@ -29,7 +30,8 @@ type runner interface {
 }
 
 type Adapter struct {
-	x runner
+	x         runner
+	mutations sync.Mutex
 }
 
 // New returns an nfqws2 adapter driving the given S51nfqws2 script path.
@@ -39,9 +41,15 @@ func New(script string) *Adapter {
 
 func (a *Adapter) Kind() engine.Kind { return engine.KindNfqws2 }
 
-func (a *Adapter) Start(ctx context.Context) error   { return a.x.Action(ctx, "start") }
-func (a *Adapter) Stop(ctx context.Context) error    { return a.x.Action(ctx, "stop") }
-func (a *Adapter) Restart(ctx context.Context) error { return a.x.Action(ctx, "restart") }
+func (a *Adapter) Start(ctx context.Context) error   { return a.action(ctx, "start") }
+func (a *Adapter) Stop(ctx context.Context) error    { return a.action(ctx, "stop") }
+func (a *Adapter) Restart(ctx context.Context) error { return a.action(ctx, "restart") }
+
+func (a *Adapter) action(ctx context.Context, action string) error {
+	a.mutations.Lock()
+	defer a.mutations.Unlock()
+	return a.x.Action(ctx, action)
+}
 
 func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 	kv, items, err := a.x.KV(ctx, "info")
@@ -150,6 +158,8 @@ func (a *Adapter) ApplyStrategies(ctx context.Context, ss []engine.Strategy) err
 		fmt.Fprintf(&b, "list nuxk-s%d.list\n%s\n.\n", i+1, strings.Join(s.Domains, "\n"))
 	}
 	b.WriteString("custom " + engine.RenderStrategies(ss, listDir) + "\n")
+	a.mutations.Lock()
+	defer a.mutations.Unlock()
 	_, err := a.x.ActionWithInput(ctx, "apply-strategies", b.String())
 	return err
 }
@@ -164,6 +174,8 @@ const listDir = "/opt/etc/nfqws2/lists"
 // slice clears it. CIDRs/Strategy are intentionally unhandled in this pass —
 // --ipset wiring is deferred (see deploy/proto plan §6/§8).
 func (a *Adapter) ApplyRouting(ctx context.Context, r engine.Routing) error {
+	a.mutations.Lock()
+	defer a.mutations.Unlock()
 	if r.Domains != nil {
 		if _, err := a.x.ActionWithInput(ctx, "apply-desync", strings.Join(r.Domains, "\n")); err != nil {
 			return err

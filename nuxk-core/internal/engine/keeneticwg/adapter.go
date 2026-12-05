@@ -26,6 +26,7 @@ type Adapter struct {
 	id, device          string
 	run, trace          func(context.Context, string) (string, error)
 	writeProfileCommand func(context.Context, string) error
+	readInterface       func(context.Context, string) ([]byte, error)
 	inventory           func(context.Context) (map[string]nativeInterface, error)
 	configured          atomic.Bool
 	profileID           atomic.Pointer[string]
@@ -35,7 +36,10 @@ func New(id, device string) *Adapter {
 	if !validID.MatchString(id) || !validDevice.MatchString(device) {
 		return nil
 	}
-	return &Adapter{id: id, device: device, run: command, trace: cloudflare, writeProfileCommand: writeNativeProfileCommand}
+	return &Adapter{
+		id: id, device: device, run: command, trace: cloudflare,
+		writeProfileCommand: writeNativeProfileCommand, readInterface: readNativeInterface,
+	}
 }
 
 func (a *Adapter) Kind() engine.Kind                                  { return engine.KindUsque }

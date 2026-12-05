@@ -309,6 +309,22 @@ func TestApplyImportMigrateAndCleanup(t *testing.T) {
 	}
 }
 
+func TestCreateHorizonGroupsUseReadableDescriptions(t *testing.T) {
+	f, m := setup(t, true)
+	for group, description := range map[string]string{
+		"nuxk-warp":  "Horizon WARP / USQUE",
+		"nuxk-vless": "Horizon VLESS",
+	} {
+		op := plane.Op{Kind: plane.OpCreateGroup, Group: group, Domains: []string{"example.com"}}
+		if err := m.B.Apply(context.Background(), op); err != nil {
+			t.Fatal(err)
+		}
+		if f.descr[group] != description {
+			t.Errorf("%s description = %q, want %q", group, f.descr[group], description)
+		}
+	}
+}
+
 func TestUnknownFirmwareRefused(t *testing.T) {
 	f, m := setup(t, true)
 	f.release = "6.00.A.1"

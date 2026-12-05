@@ -125,19 +125,429 @@ probe_one() {
     echo "check $1 0 $ms $r"
 }
 
-apply_list() {
-    mkdir -p "$LISTS"
-    tmp="$LISTS/.$1.nuxk"
+apply_list() (
+    (umask 022; mkdir -p "$LISTS") || die "cannot create nfqws2 lists directory"
+    tmp=$(mktemp "$LISTS/.$1.nuxk.XXXXXX") || die "cannot stage nfqws2 list $1"
+    trap 'rm -f "$tmp"' EXIT
     # one entry per line, trailing newline, no blanks — nuxk-core joins
     # without a final "\n" and `while read` would drop the last entry
-    { cat; echo; } | sed -e 's/\r$//' -e '/^[[:space:]]*$/d' >"$tmp" && mv "$tmp" "$LISTS/$1"
+    { cat; echo; } | sed -e 's/\r$//' -e '/^[[:space:]]*$/d' >"$tmp" ||
+        die "cannot write nfqws2 list $1"
+    # nfqws2 reads the published list after switching to its unprivileged user.
+    chmod 644 "$tmp" && mv -f "$tmp" "$LISTS/$1" || die "cannot publish nfqws2 list $1"
     echo "applied $(count "$LISTS/$1")"
-}
+)
 
 die() {
     echo "$*" >&2
     exit 1
 }
+
+# The stock engine implements NFQWS2 selection on a native Keenetic PBR mark.
+# Only a single ordinary WAN can be copied without changing client's routing.
+SCOPE_ID=PolicyNuxk
+SCOPE_NAME=nuxk-nfqws2-scope
+HORIZON_SCOPE_NAME=Horizon
+SCOPE_STATE="$CONF.nuxk-scope"
+
+scope_cli() {
+    local cli="${NUXK_NDMC:-/bin/ndmc}" result
+    if command -v timeout >/dev/null 2>&1; then
+        result=$(LD_LIBRARY_PATH="/lib:/usr/lib" timeout 8 "$cli" -c "$1" 2>&1) || return 1
+    else
+        result=$(LD_LIBRARY_PATH="/lib:/usr/lib" "$cli" -c "$1" 2>&1) || return 1
+    fi
+    case "$result" in *'error['*|*'parse error'*) return 1 ;; esac
+    printf '%s\n' "$result"
+}
+
+scope_mark() {
+    local policies
+    policies=$(scope_cli 'show ip policy') || return 1
+    printf '%s\n' "$policies" | awk -v desc="${1:-$SCOPE_NAME}" '
+        index($0, "description = " desc ":") { wanted=1; next }
+        wanted && $1 == "mark:" && $2 ~ /^[0-9a-fA-F]+$/ && $2 !~ /^0+$/ { print $2; exit }
+        /description = / { wanted=0 }'
+}
+
+scope_restore_clients() {
+    local file="$1" id original
+    while read -r id original; do
+        [ -n "$id" ] || continue
+        case "$original" in permit|conform) ;; *) return 1 ;; esac
+        scope_cli "ip hotspot host $id no policy" >/dev/null || return 1
+        scope_cli "ip hotspot host $id $original" >/dev/null || return 1
+    done < "$file"
+}
+
+scope_assign_clients() {
+    local file="$1" id original
+    while read -r id original; do
+        [ -n "$id" ] || continue
+        scope_cli "ip hotspot host $id policy $SCOPE_ID" >/dev/null || return 1
+    done < "$file"
+}
+
+scope_read_clients() {
+    scope_cli 'show ip hotspot' > "$1" || return 1
+    scope_list_clients < "$1"
+}
+
+scope_list_clients() {
+    awk -v policy="$SCOPE_ID" -v legacy="$SCOPE_NAME" -v horizon="$HORIZON_SCOPE_NAME" '
+        $1=="mac:" { mac=tolower($2) }
+        $1=="policy:" && ($2==policy || $2==legacy || $2==horizon) { print mac }' | sort -u
+}
+
+read_horizon_scope() {
+    local hosts mark settings
+    mark=$(scope_mark "$HORIZON_SCOPE_NAME") || die "Не удалось прочитать политику Keenetic"
+    if [ -z "$mark" ] || [ ! -f "$SCOPE_STATE" ]; then
+        echo unconfigured
+        return
+    fi
+    if [ "${1:-}" = selected ] && [ "$(sed -n '1p' "$SCOPE_STATE")" != selected ]; then
+        echo unconfigured
+        return
+    fi
+    settings=$(scope_cli 'show running-config') || die "Не удалось прочитать конфигурацию Keenetic"
+    [ "$(printf '%s\n' "$settings" | scope_profile_name)" = "$HORIZON_SCOPE_NAME" ] || die "Имя Horizon используется другой политикой Keenetic"
+    hosts=$(scope_cli 'show ip hotspot') || die "Не удалось прочитать устройства Keenetic"
+    echo configured
+    printf '%s\n' "$hosts" | scope_list_clients
+}
+
+scope_profile() {
+    awk -v id="$SCOPE_ID" '
+        $1=="ip" && $2=="policy" && $3==id { active=1; next }
+        active && /^[^[:space:]]/ { exit }
+        active { $1=$1; print }'
+}
+
+scope_profile_name() {
+    scope_profile | awk '$1=="description" && NF==2 {print $2}'
+}
+
+scope_global_interfaces() {
+    # Horizon's own tunnel interfaces can be global for DNS routing without
+    # belonging to the WAN-only client policy. All other global interfaces
+    # must still amount to the current single ordinary uplink.
+    awk -v tunnels="$1" '
+        function flush(owned) {
+            owned = (name ~ /^OpkgTun[0-9]+$/ && (descr == "usque" || descr == "nuxk-vless")) ||
+                (name ~ /^Wireguard[0-9]+$/ && descr == "Horizon-WARP-Managed")
+            if (name != "" && global && owned == tunnels) print (alias != "" ? alias : name)
+        }
+        /^[^[:space:]]/ {
+            flush()
+            name=($1=="interface" && NF==2 ? $2 : "")
+            alias=""; descr=""; global=0
+            next
+        }
+        $1=="rename" && NF==2 { alias=$2 }
+        $1=="description" && NF==2 { descr=$2 }
+        $1=="ip" && $2=="global" { global=1 }
+        END { flush() }'
+}
+
+scope_wan_only_profile() {
+    # Keenetic records explicit refusals for tunnel interfaces created after
+    # this policy. They preserve the intended WAN-only route.
+    awk -v wan="$1" -v owned="$2" -v label="$3" '
+        BEGIN { split(owned, names, "\n"); for (n in names) tunnels[names[n]]=1 }
+        $0=="description " label { next }
+        $0=="permit global " wan { allowed++; next }
+        NF==4 && $1=="no" && $2=="permit" && $3=="global" && tunnels[$4] { next }
+        label=="Horizon" && NF==3 && $1=="permit" && $2=="global" && tunnels[$3] { next }
+        label=="Horizon" && $1=="dns-proxy" && $2=="route" && $3=="object-group" && $4 ~ /^nuxk-[a-zA-Z0-9-]+$/ { next }
+        { invalid=1 }
+        END { exit !(allowed==1 && !invalid) }'
+}
+
+scope_expected_clients() {
+    cut -d ' ' -f1 "$1" | sort -u
+}
+
+scope_client_is_permitted() {
+    awk -v id="$1" -v require_default="$3" '
+        $1=="mac:" { same=(tolower($2)==id); registered=0; permit=0 }
+        same && $1=="registered:" { registered=($2=="yes") }
+        same && $1=="access:" { permit=($2=="permit") }
+        same && $1=="policy:" && registered && permit && (!require_default || NF==1) { found=1 }
+        END { exit !found }' "$2"
+}
+
+scope_ordered_rule() {
+    awk -v rule="$1" -v reject="${2:-}" '
+        reject != "" && index($0, reject) { bad=1 }
+        index($0, rule) { guarded=1 }
+        / -j NFQUEUE / { queued=1; if (!guarded) bad=1 }
+        END { exit !(queued && !bad) }'
+}
+
+scope_verify_engine() {
+    local mode="$1" mark post pre outgoing inverse reply
+    mark=$(conf_get POLICY_MARK)
+    [ -n "$mark" ] || return 1
+    mark=$(printf '%s' "$mark" | sed -E 's/0x0+([0-9a-f])/0x\1/g')
+    post=$(iptables -w -t mangle -S nfqws_post 2>/dev/null) || return 2
+    pre=$(iptables -w -t mangle -S nfqws_pre 2>/dev/null) || return 2
+    printf '%s\n' "$post" | grep -q ' -j NFQUEUE ' || return 2
+    printf '%s\n' "$pre" | grep -q ' -j NFQUEUE ' || return 2
+    outgoing="-m mark ! --mark $mark -j RETURN"
+    inverse="-m mark --mark $mark -j RETURN"
+    reply='-m connmark --mark 0x20000000/0x20000000 -j RETURN'
+    if [ "$mode" = excluded ]; then
+        outgoing="$inverse"
+        inverse="-m mark ! --mark $mark -j RETURN"
+        reply="$outgoing"
+    fi
+    printf '%s\n' "$post" | scope_ordered_rule "$outgoing" "$inverse" &&
+        printf '%s\n' "$pre" | scope_ordered_rule "$reply" &&
+        iptables -w -t mangle -C POSTROUTING -j nfqws_post 2>/dev/null &&
+        {
+            iptables -w -t mangle -C FORWARD -j nfqws_pre 2>/dev/null ||
+                iptables -w -t mangle -C PREROUTING -j nfqws_pre 2>/dev/null
+        }
+}
+
+scope_confirm_engine() {
+    local attempt result confirmed=0
+    # Assigning a native client policy triggers Keenetic's asynchronous
+    # netfilter callback, which can briefly remove the stock NFQWS2 chains.
+    # Wait for the rebuild to settle; an observed inverted guard is an error.
+    for attempt in 1 2 3 4 5; do
+        result=0
+        scope_verify_engine "$1" || result=$?
+        case "$result" in
+            0) [ "$confirmed" = 0 ] || return 0; confirmed=1 ;;
+            2) confirmed=0 ;;
+            *) return 1 ;;
+        esac
+        sleep 1
+    done
+    return 1
+}
+
+apply_device_scope() (
+    local mode id original stage settings policies profile iface routes6 mark was_running=0 created=0
+    local wanted_name="$SCOPE_NAME" profile_name renamed=0 changed=0 saved=0 deleted=0
+    [ "${2:-}" != horizon ] || wanted_name="$HORIZON_SCOPE_NAME"
+    IFS= read -r mode
+    case "$mode" in all|selected|excluded) ;; *) die "Недопустимый режим устройств NFQWS2" ;; esac
+    if [ "$mode" = all ] && [ ! -f "$SCOPE_STATE" ]; then
+        if grep -q '[^[:space:]]'; then die "Режим всех устройств NFQWS2 не принимает список"; fi
+        echo applied
+        exit 0
+    fi
+    stage=$(mktemp -d "$CONF.nuxk-scope.XXXXXX") || die "Не удалось подготовить настройки устройств NFQWS2"
+    trap 'rm -rf "$stage"' EXIT
+
+    sed '/^[[:space:]]*$/d' > "$stage/ids"
+    if [ "$mode" = excluded ] && [ ! -s "$stage/ids" ] && [ "${2:-}" != horizon ]; then mode=all; fi
+    if [ "$mode" = all ] && [ -s "$stage/ids" ]; then die "Режим всех устройств NFQWS2 не принимает список"; fi
+    if [ "$mode" = all ] && [ ! -f "$SCOPE_STATE" ]; then echo applied; exit 0; fi
+    [ -x "$STOCK" ] && [ -f "$CONF" ] || die "NFQWS2 не установлен"
+    settings=$(scope_cli 'show running-config') || die "Политика устройств Keenetic недоступна"
+    policies=$(scope_cli 'show ip policy') || die "Политика устройств Keenetic недоступна"
+    profile=$(printf '%s\n' "$settings" | scope_profile)
+    profile_name=$(printf '%s\n' "$profile" | awk '$1=="description" && NF==2 {print $2}')
+    mark=$(scope_mark "${profile_name:-$wanted_name}") || die "Политика устройств Keenetic недоступна"
+    if [ -n "$profile" ] || [ -n "$mark" ]; then
+        if [ ! -f "$SCOPE_STATE" ] || { [ "$profile_name" != "$SCOPE_NAME" ] && [ "$profile_name" != "$HORIZON_SCOPE_NAME" ]; }; then
+            die "Имя политики Keenetic уже используется"
+        fi
+    fi
+    cp -p "$CONF" "$stage/previous" || die "Не удалось сохранить настройки NFQWS2"
+    if [ -f "$SCOPE_STATE" ]; then
+        sed '1d' "$SCOPE_STATE" > "$stage/old" || die "Не удалось прочитать текущую область NFQWS2"
+    else
+        : > "$stage/old"
+    fi
+    scope_read_clients "$stage/hosts" > "$stage/current" || die "Не удалось прочитать устройства Keenetic"
+    if [ -n "$mark" ]; then
+        scope_expected_clients "$stage/old" > "$stage/expected"
+        if [ "${3:-}" = adopt ]; then
+            while read -r id; do
+                original=$(awk -v id="$id" '$1==id {print $2}' "$stage/old")
+                if [ -z "$original" ]; then
+                    original=permit
+                    if printf '%s\n' "$settings" | grep -Fq "host $id conform"; then original=conform; fi
+                fi
+                printf '%s %s\n' "$id" "$original"
+            done < "$stage/current" > "$stage/native"
+            mv "$stage/native" "$stage/old" || die "Не удалось прочитать назначения Keenetic"
+        elif ! cmp -s "$stage/current" "$stage/expected"; then
+            die "Назначения устройств Keenetic изменились вне Horizon"
+        fi
+        while read -r id original; do
+            [ -n "$id" ] || continue
+            scope_client_is_permitted "$id" "$stage/hosts" 0 ||
+                die "Разрешение устройства $id изменено вне Horizon"
+        done < "$stage/old"
+    fi
+    : > "$stage/new"
+    if [ "$mode" != all ]; then
+        if printf '%s\n' "$policies" | grep 'description = ' | grep -Fiv "description = ${profile_name:-$wanted_name}:" | grep -q .; then
+            die "Выбор устройств поддерживается только без сторонних политик подключения Keenetic"
+        fi
+        iface=$(scope_cli 'show ip route' | awk '$1 == "0.0.0.0/0" && $2 != "0.0.0.0" {print $3}')
+        case "$iface" in ''|*[!A-Za-z0-9_.-]*) die "Выбор устройств требует один обычный WAN Keenetic" ;; esac
+        if [ "$(printf '%s\n' "$settings" | scope_global_interfaces 0)" != "$iface" ]; then
+            die "Выбор устройств требует один глобальный WAN без резервных подключений"
+        fi
+        if [ -n "$profile" ] &&
+            ! printf '%s\n' "$profile" | scope_wan_only_profile "$iface" "$(printf '%s\n' "$settings" | scope_global_interfaces 1)" "$profile_name"; then
+            die "Политика устройств Horizon изменена вне Horizon"
+        fi
+        routes6=$(scope_cli 'show ipv6 route') || die "Не удалось проверить маршруты IPv6 Keenetic"
+        if printf '%s\n' "$routes6" | grep -Eq '(^|[[:space:]])::/0([[:space:]]|$)'; then
+            die "Выбор устройств с глобальным IPv6 пока не поддерживается"
+        fi
+        while IFS= read -r id; do
+            printf '%s\n' "$id" | grep -Eq '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' || die "Некорректный MAC"
+            original=$(awk -v id="$id" '$1 == id {print $2}' "$stage/old")
+            if [ -z "$original" ] || [ -z "$mark" ]; then
+                scope_client_is_permitted "$id" "$stage/hosts" 1 ||
+                    die "Устройство $id недоступно для назначения политики"
+                if [ -z "$original" ]; then
+                    original=permit
+                    if printf '%s\n' "$settings" | grep -Fq "host $id conform"; then original=conform; fi
+                fi
+            fi
+            printf '%s %s\n' "$id" "$original" >> "$stage/new"
+        done < "$stage/ids"
+    fi
+    if [ "${3:-}" = adopt ]; then
+        [ "$profile_name" = "$HORIZON_SCOPE_NAME" ] && [ -n "$mark" ] || die "Политика Horizon исчезла из Keenetic"
+        scope_expected_clients "$stage/new" > "$stage/expected"
+        cmp -s "$stage/current" "$stage/expected" || die "Список устройств снова изменился в Keenetic"
+    fi
+
+    if [ "${1:-}" = check ]; then
+        echo checked
+        exit 0
+    fi
+
+    # The stock script sources this file for its boot and firmware callbacks.
+    # Refuse to start/rebuild if it cannot resolve the policy. Without this
+    # guard the stock implementation would silently queue everyone's traffic.
+    cp -p "$CONF" "$stage/next" || die "Не удалось подготовить настройки NFQWS2"
+    sed '/^# BEGIN HORIZON DEVICE SCOPE$/,/^# END HORIZON DEVICE SCOPE$/d' "$CONF" > "$stage/next" ||
+        die "Не удалось подготовить настройки NFQWS2"
+    if [ "$mode" != all ]; then
+        {
+            echo '# BEGIN HORIZON DEVICE SCOPE'
+            printf 'POLICY_NAME="%s"\n' "$wanted_name"
+            if [ "$mode" = excluded ]; then echo 'POLICY_EXCLUDE=1'; else echo 'POLICY_EXCLUDE=0'; fi
+            cat <<'EOF'
+case "$1" in
+    stop|status|firewall_stop) ;;
+    *)
+        LD_LIBRARY_PATH="/lib:/usr/lib" /bin/ndmc -c 'show ip policy' |
+            awk -v label="$POLICY_NAME" 'index($0, "description = " label ":") { wanted=1; next }
+                 wanted && $1 == "mark:" && $2 ~ /^[0-9a-fA-F]+$/ && $2 !~ /^0+$/ { found=1 }
+                 /description = / { wanted=0 }
+                 END { exit !found }' ||
+            {
+                /opt/etc/init.d/S51nfqws2 firewall_stop >/dev/null 2>&1 || true
+                echo "Политика устройств NFQWS2 отсутствует" >&2
+                exit 1
+            }
+        ;;
+esac
+EOF
+            echo '# END HORIZON DEVICE SCOPE'
+        } >> "$stage/next" || die "Не удалось подготовить настройки NFQWS2"
+    fi
+
+    # Keep untouched native assignments in place, including edits already
+    # applied by Keenetic. Only reverse changes made by this invocation.
+    if [ -n "$mark" ]; then
+        awk 'FILENAME==ARGV[1] { keep[$1]=1; next } !($1 in keep)' "$stage/new" "$stage/old" > "$stage/remove"
+        awk 'FILENAME==ARGV[1] { keep[$1]=1; next } !($1 in keep)' "$stage/old" "$stage/new" > "$stage/add"
+        if [ -s "$stage/remove" ] || [ -s "$stage/add" ]; then changed=1; fi
+        scope_read_clients "$stage/latest-hosts" > "$stage/latest" || die "Не удалось перечитать устройства Keenetic"
+        cmp -s "$stage/latest" "$stage/current" || die "Список устройств снова изменился в Keenetic"
+    else
+        cp "$stage/new" "$stage/add" || die "Не удалось подготовить назначения Keenetic"
+    fi
+    if is_running; then
+        was_running=1
+        "$STOCK" stop >/dev/null 2>&1 || die "Не удалось остановить NFQWS2 перед сменой политики"
+    fi
+    rollback_scope() {
+        local restore_failed=0
+        if is_running; then "$STOCK" stop >/dev/null 2>&1 || restore_failed=1; fi
+        if [ "$deleted" = 1 ]; then
+            iface=$(printf '%s\n' "$profile" | awk '$1=="permit" && $2=="global" && NF==3 { print $3 }')
+            scope_cli "ip policy $SCOPE_ID" >/dev/null &&
+                scope_cli "ip policy $SCOPE_ID description $profile_name" >/dev/null &&
+                scope_cli "ip policy $SCOPE_ID permit global $iface" >/dev/null || restore_failed=1
+        fi
+        scope_restore_clients "$stage/add" || restore_failed=1
+        if [ -n "$mark" ]; then scope_assign_clients "$stage/remove" || restore_failed=1; fi
+        cp -p "$stage/previous" "$CONF" || restore_failed=1
+        if [ "$renamed" = 1 ]; then
+            scope_cli "ip policy $SCOPE_ID description $profile_name" >/dev/null || restore_failed=1
+        fi
+        if [ "$created" = 1 ]; then
+            scope_cli "no ip policy $SCOPE_ID" >/dev/null || restore_failed=1
+        fi
+        if [ "$saved" = 1 ] && [ "$restore_failed" = 0 ]; then
+            scope_cli 'system configuration save' >/dev/null || restore_failed=1
+        fi
+        if [ "$restore_failed" = 0 ] && [ "$was_running" = 1 ]; then
+            "$STOCK" start >/dev/null 2>&1 && is_running || restore_failed=1
+        fi
+        [ "$restore_failed" = 0 ] || die "Не удалось восстановить NFQWS2. Проверьте конфигурацию роутера"
+        die "Область NFQWS2 не применена${1:+: $1}. Прежняя конфигурация восстановлена"
+    }
+
+    if [ "$mode" != all ] && [ -z "$mark" ]; then
+        scope_cli "ip policy $SCOPE_ID" >/dev/null || rollback_scope
+        created=1
+        scope_cli "ip policy $SCOPE_ID description $wanted_name" >/dev/null || rollback_scope
+        scope_cli "ip policy $SCOPE_ID permit global $iface" >/dev/null || rollback_scope
+        [ -n "$(scope_mark "$wanted_name")" ] || rollback_scope
+    elif [ "$mode" != all ] && [ "$profile_name" != "$wanted_name" ]; then
+        scope_cli "ip policy $SCOPE_ID description $wanted_name" >/dev/null || rollback_scope
+        renamed=1
+    fi
+    if [ -n "$mark" ]; then scope_restore_clients "$stage/remove" || rollback_scope; fi
+    scope_assign_clients "$stage/add" || rollback_scope
+    # A CLI success is not sufficient. Compare the router's effective host
+    # membership, including unrelated clients unexpectedly in this policy.
+    scope_read_clients "$stage/applied-hosts" > "$stage/applied" || rollback_scope "не удалось прочитать назначения Keenetic"
+    scope_expected_clients "$stage/new" > "$stage/expected"
+    cmp -s "$stage/applied" "$stage/expected" || rollback_scope "назначения в Keenetic не совпали со списком"
+    mv "$stage/next" "$CONF" || rollback_scope
+    if [ "$was_running" = 1 ]; then
+        "$STOCK" start >/dev/null 2>&1 && is_running || rollback_scope "NFQWS2 не запустился с новой политикой"
+        if [ "$mode" != all ]; then
+            scope_confirm_engine "$mode" || rollback_scope "правила NFQWS2 не подтвердили выбранную политику"
+        fi
+    fi
+    if [ "$mode" = all ]; then
+        if [ -n "$mark" ]; then
+            scope_cli "no ip policy $SCOPE_ID" >/dev/null || rollback_scope
+            deleted=1
+            if [ "$profile_name" = "$HORIZON_SCOPE_NAME" ]; then
+                saved=1
+                scope_cli 'system configuration save' >/dev/null || rollback_scope "не удалось сохранить политику Keenetic"
+            fi
+        fi
+        rm -f "$SCOPE_STATE" || rollback_scope
+    else
+        if [ "${2:-}" = horizon ] && [ "$created$renamed$changed" != 000 ]; then
+            saved=1
+            scope_cli 'system configuration save' >/dev/null || rollback_scope "не удалось сохранить политику Keenetic"
+        fi
+        { printf '%s\n' "$mode"; cat "$stage/new"; } > "$stage/state" &&
+            mv "$stage/state" "$SCOPE_STATE" || rollback_scope
+    fi
+    echo applied
+)
 
 # nuxk's strategies live in NFQWS_ARGS_CUSTOM (the stock script puts it
 # first, as its own profile) plus one hostlist each, lists/nuxk-sN.list.
@@ -221,7 +631,8 @@ apply_strategies() {
         "list "*)
             open=${line#list }
             case "$open" in nuxk-s[0-9]*.list) ;; *) rm -rf "$STAGE"; die "bad list name: $open" ;; esac
-            : >"$STAGE/$open" || { rm -rf "$STAGE"; die "список $open не записался (место на флеше?)"; }
+            : >"$STAGE/$open" && chmod 644 "$STAGE/$open" ||
+                { rm -rf "$STAGE"; die "список $open не записался"; }
             ;;
         custom | "custom "*)
             new=${line#custom}
@@ -289,8 +700,16 @@ case "$1" in
 info) info ;;
 probe) probe ;;
 apply-strategies) apply_strategies ;;
+apply-device-scope) apply_device_scope ;;
+check-device-scope) apply_device_scope check ;;
+apply-horizon-scope) apply_device_scope apply horizon ;;
+check-horizon-scope) apply_device_scope check horizon ;;
+adopt-horizon-scope) apply_device_scope apply horizon adopt ;;
+check-native-horizon-scope) apply_device_scope check horizon adopt ;;
+read-horizon-scope) read_horizon_scope ;;
+read-horizon-selection) read_horizon_scope selected ;;
 apply-desync)
-    apply_list user.list
+    apply_list user.list || exit 1
     # SIGHUP re-reads the lists without dropping the queue
     is_running && "$STOCK" reload >/dev/null 2>&1
     exit 0

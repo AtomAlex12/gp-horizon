@@ -226,6 +226,66 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WarpTransportStatus" }
+  /api/v1/nfqws2/devices:
+    get:
+      tags: [agent]
+      operationId: nfqwsDeviceScope
+      responses:
+        "200":
+          description: Registered clients and the effective NFQWS2 selection
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NfqwsDeviceScope" }
+        "503": {description: Client inventory or policy is unavailable}
+    put:
+      tags: [agent]
+      operationId: setNfqwsDeviceScope
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NfqwsDevicePolicy" }
+      responses:
+        "200":
+          description: Applied and saved NFQWS2-only policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NfqwsDeviceScope" }
+        "400": {description: Invalid mode or device selection}
+        "409": {description: The requested policy could not be applied or the common Horizon policy controls the selection}
+        "500": {description: Policy persistence failed}
+        "503": {description: Client inventory or policy is unavailable}
+
+  /api/v1/devices/policy:
+    get:
+      tags: [agent]
+      operationId: horizonDevicePolicy
+      responses:
+        "200":
+          description: Registered clients and the common Horizon bypass policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HorizonDevicePolicy" }
+        "503": {description: Device policy is unavailable}
+    put:
+      tags: [agent]
+      operationId: setHorizonDevicePolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/HorizonDevicePolicyUpdate" }
+      responses:
+        "200":
+          description: Applied and saved common device policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HorizonDevicePolicy" }
+        "400": {description: Invalid device selection}
+        "409": {description: A layer could not apply the requested bypass policy}
+        "500": {description: Policy persistence failed}
+        "503": {description: Device policy is unavailable}
+
   /api/v1/nfqws2/files:
     get:
       tags: [agent]
@@ -1107,6 +1167,64 @@ components:
           schema: { $ref: "#/components/schemas/Error" }
 
   schemas:
+    NfqwsDevicePolicy:
+      type: object
+      required: [mode, selected]
+      properties:
+        mode:
+          type: string
+          enum: [all, selected, excluded]
+          description: Preserve the stock policy, limit processing to the listed clients, or exclude the listed clients respectively.
+        selected:
+          type: array
+          items: {type: string}
+    NfqwsDeviceScope:
+      allOf:
+        - $ref: "#/components/schemas/NfqwsDevicePolicy"
+        - type: object
+          required: [devices]
+          properties:
+            warning: {type: string, description: The saved policy could not be restored or verified.}
+            devices:
+              type: array
+              items:
+                $ref: "#/components/schemas/HorizonRegisteredDevice"
+    HorizonRegisteredDevice:
+      type: object
+      required: [id, name]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        ipv4: {type: string}
+    HorizonDevicePolicySelection:
+      type: object
+      required: [excluded]
+      properties:
+        excluded:
+          type: array
+          uniqueItems: true
+          items: {type: string}
+    HorizonDevicePolicyUpdate:
+      allOf:
+        - $ref: "#/components/schemas/HorizonDevicePolicySelection"
+        - type: object
+          properties:
+            base_excluded:
+              description: Group shown to the user before the change. A different router assignment returns 409.
+              type: array
+              uniqueItems: true
+              items: {type: string}
+    HorizonDevicePolicy:
+      allOf:
+        - $ref: "#/components/schemas/HorizonDevicePolicySelection"
+        - type: object
+          required: [devices]
+          properties:
+            legacy: {type: boolean, description: Exclusions are a migration proposal derived from the NFQWS2-only policy.}
+            warning: {type: string, description: A policy change or restore could not be confirmed.}
+            devices:
+              type: array
+              items: { $ref: "#/components/schemas/HorizonRegisteredDevice" }
     WarpScoutOptions:
       type: object
       properties:
@@ -1200,6 +1318,7 @@ components:
       properties:
         available: { type: boolean }
         registered: { type: boolean }
+        unavailable_reason: { type: string, description: Firmware does not meet the WARPScout requirement }
         profiles: { type: array, items: { $ref: "#/components/schemas/WarpScoutProfile" } }
         job:
           oneOf:
@@ -1664,7 +1783,7 @@ components:
       properties:
         name: { type: string }
         mode: { $ref: "#/components/schemas/ListMode" }
-        domains: { type: array, items: { type: string }, minItems: 1 }
+        domains: { type: array, items: { type: string }, description: May be empty for an existing WARP or VLESS list emptied in Keenetic. }
         source: { type: string, description: "manual | imported:<group> | preset:<id>" }
 
     PlaneDesired:
@@ -1673,6 +1792,7 @@ components:
       properties:
         lists: { type: array, items: { $ref: "#/components/schemas/PlaneList" } }
         on_down: { $ref: "#/components/schemas/OnDown" }
+        warp_route_enabled: { type: boolean, description: Rebind or disable the managed WARP route. Omit to keep the current setting. }
         warp_transport: { type: string, enum: [usque, amneziawg], readOnly: true }
         warp_native_iface: { type: string, readOnly: true }
         warp_native_profile:
@@ -1722,6 +1842,24 @@ components:
         interface: { type: string }
         domains: { type: array, items: { type: string } }
 
+    PlaneScopedRoute:
+      type: object
+      required: [policy, group_present, domains, routes]
+      properties:
+        policy: { type: string }
+        group_present: { type: boolean }
+        domains: { type: [array, "null"], items: { type: string } }
+        routes:
+          type: [array, "null"]
+          items:
+            type: object
+            required: [group, interface, auto]
+            properties:
+              group: { type: string }
+              interface: { type: string }
+              auto: { type: boolean }
+              index: { type: string }
+
     PlaneStatus:
       type: object
       required: [backend, apply, ifaces, on_down, groups, desync, desync_ok, desync_managed, lists, pending]
@@ -1739,6 +1877,8 @@ components:
         conflicts: { type: array, items: { $ref: "#/components/schemas/PlaneConflict" } }
         foreign: { type: array, items: { $ref: "#/components/schemas/PlaneForeign" } }
         warnings: { type: array, items: { type: string } }
+        warp_route: { $ref: "#/components/schemas/PlaneScopedRoute" }
+        vless_route: { $ref: "#/components/schemas/PlaneScopedRoute" }
         last_error: { type: string }
         checked_at: { type: integer }
         applied_at: { type: integer }

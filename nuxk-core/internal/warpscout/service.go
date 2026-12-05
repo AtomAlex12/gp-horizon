@@ -32,10 +32,11 @@ var (
 )
 
 type Status struct {
-	Available  bool      `json:"available"`
-	Registered bool      `json:"registered"`
-	Job        *Job      `json:"job"`
-	Profiles   []Profile `json:"profiles"`
+	UnavailableReason string    `json:"unavailable_reason,omitempty"`
+	Available         bool      `json:"available"`
+	Registered        bool      `json:"registered"`
+	Job               *Job      `json:"job"`
+	Profiles          []Profile `json:"profiles"`
 }
 
 type Job struct {

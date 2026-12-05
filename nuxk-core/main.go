@@ -134,8 +134,19 @@ func main() {
 	if err := st.LoadJSON("plane", &planeIntent); err != nil {
 		slog.Warn("warp: не удалось прочитать состояние маршрутизации", "err", err)
 	}
+	firmwareCtx, cancelFirmware := context.WithTimeout(context.Background(), 5*time.Second)
+	firmwareErr := keeneticwg.CheckVersion(firmwareCtx)
+	cancelFirmware()
+	var scout *warpscout.Service
+	var scoutDisabled string
+	if firmwareErr == nil {
+		scout = warpscout.New(cfg.WarpScoutCommand, filepath.Join(cfg.StateDir, "warpscout"))
+		defer func() { _ = scout.Stop() }()
+	} else {
+		scoutDisabled = "Для WARPScout требуется KeeneticOS 5.2.0 или новее"
+	}
 	var pendingNativeWarp string
-	if cfg.Plane.Backend == "keenetic" && cfg.Plane.Apply && planeIntent.WarpTransport == plane.WarpAWG && planeIntent.WarpNativeIface == "" {
+	if firmwareErr == nil && cfg.Plane.Backend == "keenetic" && cfg.Plane.Apply && planeIntent.WarpTransport == plane.WarpAWG && planeIntent.WarpNativeIface == "" {
 		if native := keeneticwg.New(cfg.WarpNativeIface, cfg.WarpNativeDevice); native != nil {
 			recoverCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			err := adoptManualNativeWarp(recoverCtx, cfg, st, native)
@@ -148,9 +159,8 @@ func main() {
 			}
 		}
 	}
-	warpRuntime := makeWarp(cfg, planeIntent)
+	warpRuntime := makeWarp(cfg, planeIntent, firmwareErr)
 	warpMux := warpRuntime.mux
-	scout := warpscout.New(cfg.WarpScoutCommand, filepath.Join(cfg.StateDir, "warpscout"))
 	var nativeWarp string
 	if warpRuntime.native != nil {
 		warpMux.ConfigureNativeRunIntent(st)
@@ -161,6 +171,7 @@ func main() {
 		}
 		cancel()
 	}
+	var nfqwsAdapter *nfqws2.Adapter
 	for _, w := range []struct {
 		kind   engine.Kind
 		script string
@@ -172,7 +183,10 @@ func main() {
 			}
 			return usque.New(s)
 		}},
-		{engine.KindNfqws2, cfg.Engines.Nfqws2, func(s string) engine.Engine { return nfqws2.New(s) }},
+		{engine.KindNfqws2, cfg.Engines.Nfqws2, func(s string) engine.Engine {
+			nfqwsAdapter = nfqws2.New(s)
+			return nfqwsAdapter
+		}},
 		{engine.KindXray, cfg.Engines.Xray, func(s string) engine.Engine { return xray.New(s, strings.ToLower(cfg.Plane.IfaceVless)) }},
 	} {
 		switch _, err := os.Stat(w.script); {
@@ -202,14 +216,17 @@ func main() {
 	// Routing plane: drives the firmware's DNS routing. Off unless configured,
 	// plan-only unless PLANE_APPLY=1.
 	var pm *plane.Manager
+	keeneticAPI := keenetic.New(cfg.Plane.RCI)
+	keeneticAPI.ConfigureHorizonRoutePermitStore(st)
 	switch cfg.Plane.Backend {
 	case "", "off":
 	case "keenetic":
 		pc := plane.Config{
-			WarpNativeIface:     nativeWarp,
-			WarpNativeCandidate: pendingNativeWarp,
-			Ifaces:              map[plane.Mode]string{plane.ModeWarp: cfg.Plane.IfaceWarp, plane.ModeVless: cfg.Plane.IfaceVless},
-			Apply:               cfg.Plane.Apply, V6Deny: cfg.Plane.V6Deny, Every: cfg.Plane.Every,
+			WarpNativeIface:       nativeWarp,
+			WarpNativeCandidate:   pendingNativeWarp,
+			WarpNativeUnavailable: firmwareErr != nil,
+			Ifaces:                map[plane.Mode]string{plane.ModeWarp: cfg.Plane.IfaceWarp, plane.ModeVless: cfg.Plane.IfaceVless},
+			Apply:                 cfg.Plane.Apply, V6Deny: cfg.Plane.V6Deny, Every: cfg.Plane.Every,
 		}
 		if _, ok := reg.Get(engine.KindNfqws2); ok {
 			// «DPI» list → nfqws2 hostlist, through the controller so it is
@@ -218,10 +235,10 @@ func main() {
 				return ctl.Apply(ctx, engine.KindNfqws2, engine.Routing{Domains: append([]string{}, doms...)})
 			}
 		}
-		router := keenetic.New(cfg.Plane.RCI)
+		router := keeneticAPI
 		pm = plane.NewManager(router, st, pc)
 		entwareRouting := &entware.Routing{Addr: warpRuntime.addr, RouterDNS: cfg.DNSRouterAddr(),
-			Script: engine.Exec{Script: cfg.WarpAWGDriver}, RCI: router, Store: st}
+			Script: engine.Exec{Script: cfg.WarpAWGDriver}, RCI: router, Store: st, CheckPolicy: router.CheckEntwareWarpPolicy}
 		pm.CleanupInactiveAWG = func(ctx context.Context) error {
 			if fi, err := os.Stat(cfg.WarpAWGDriver); err == nil && fi.Mode().IsRegular() {
 				if err := entwareRouting.Script.Action(ctx, "stop-if-owned"); err != nil {
@@ -244,9 +261,12 @@ func main() {
 			s := pm.Status()
 			var doms []string
 			for _, g := range s.Groups {
-				if s.Apply {
+				if s.Apply && (g.Mode != plane.ModeWarp || s.WarpRoute == nil) {
 					doms = append(doms, g.Domains...)
 				}
+			}
+			if s.Apply && s.WarpRoute != nil && len(s.WarpRoute.Routes) != 0 {
+				doms = append(doms, s.WarpRoute.Domains...)
 			}
 			for _, f := range s.Foreign {
 				doms = append(doms, f.Domains...)
@@ -258,7 +278,71 @@ func main() {
 		slog.Error("unknown PLANE backend", "plane", cfg.Plane.Backend)
 		os.Exit(1)
 	}
+	var devices *api.DeviceScopes
+	var restoredDevicePolicy bool
+	if nfqwsAdapter != nil {
+		scope := nfqwsAdapter.DeviceScope(cfg.Engines.Nfqws2)
+		devices = api.NewDeviceScopes(st, keeneticAPI.Clients, scope.Apply)
+		if pm != nil {
+			addresses := []string{cfg.DNSAddr()}
+			if entware.DedicatedAddress(warpRuntime.addr) && warpRuntime.addr != addresses[0] {
+				addresses = append(addresses, warpRuntime.addr)
+			}
+			runtime := &devicePolicyRuntime{
+				macs:             keenetic.NewBypassMACs(keeneticAPI.Run),
+				checkNFQWS:       scope.CheckHorizon,
+				applyNFQWS:       scope.ApplyHorizon,
+				checkNativeNFQWS: scope.CheckNativeHorizon,
+				adoptNFQWS:       scope.AdoptHorizon,
+				checkRoutes: func(ctx context.Context) error {
+					intent, err := pm.Desired()
+					if err != nil {
+						return err
+					}
+					if intent.WarpTransport == plane.WarpAWG && intent.WarpNativeIface == "" && pm.AWG != nil {
+						return errors.New("политика Horizon требует WARP USQUE или нативный WARP: Entware AmneziaWG пока не поддерживает выбранный DNS")
+					}
+					return keeneticAPI.CheckHorizonRoutePolicy(ctx)
+				},
+				routePolicy: pm.SetHorizonRoutePolicy,
+				bindDNS: func(ctx context.Context, bind bool) error {
+					if bind {
+						keeneticAPI.RequireHorizonDNSBinding(true)
+					}
+					if err := keeneticAPI.SetHorizonDNSBinding(ctx, bind, addresses...); err != nil {
+						return err
+					}
+					if !bind {
+						keeneticAPI.RequireHorizonDNSBinding(false)
+					}
+					return nil
+				},
+				dnsClients: func(ctx context.Context, ids []string) error {
+					return keeneticAPI.SetHorizonDNSSelection(ctx, ids, cfg.DNSAddr())
+				},
+				verifyDNS: func(ctx context.Context) error {
+					return keeneticAPI.VerifyHorizonDNSBinding(ctx, addresses...)
+				},
+			}
+			devices.ConfigureSelectedHorizon(runtime.Apply, scope.NativeHorizon, runtime.Adopt)
+			if saved, err := devices.HasSavedHorizonPolicy(); saved || err != nil {
+				keeneticAPI.RequireHorizonDNSBinding(true)
+				// Do not start DNS or the routing reconciler before a saved
+				// policy has had the chance to rebuild its router-side state.
+				restoredDevicePolicy = true
+				if err := devices.Restore(ctx); err != nil {
+					slog.Warn("не удалось восстановить политику Horizon", "err", err)
+				}
+			}
+			go devices.WatchNativeHorizon(ctx)
+		}
+	}
 	go func() {
+		if devices != nil && !restoredDevicePolicy {
+			if err := devices.Restore(ctx); err != nil {
+				slog.Warn("не удалось восстановить политику устройств", "err", err)
+			}
+		}
 		if warpMux != nil {
 			boot, cancel := context.WithTimeout(ctx, 25*time.Second)
 			if err := warpMux.Recover(boot); err != nil {
@@ -305,7 +389,12 @@ func main() {
 	}
 	// components from the panel: a router's, where `nuxk` put them
 	if pm != nil {
-		uo.Have = func(id string) update.Presence { return presence(id, hub.Get(), dnsSvc, pm, cfg) }
+		uo.Have = func(id string) update.Presence {
+			if id == "scout" && scoutDisabled != "" {
+				return update.Presence{Cannot: scoutDisabled}
+			}
+			return presence(id, hub.Get(), dnsSvc, pm, cfg)
+		}
 	}
 	upd := update.New(uo, st)
 	go upd.Run(ctx)
@@ -317,7 +406,7 @@ func main() {
 		Paths: func() []dns.Path { return dnsPaths(hub.Get(), cfg) },
 	}
 	if pm != nil {
-		dopt.Hook = keenetic.DNSHook{B: keenetic.New(cfg.Plane.RCI)}
+		dopt.Hook = keenetic.DNSHook{B: keeneticAPI}
 		// SmartDNS (beta): offered on a router; installed by `nuxk dns`
 		if cfg.SmartDNSInit != "" {
 			dopt.SmartDNS = &dns.SmartDNSOptions{
@@ -364,16 +453,15 @@ func main() {
 	sg.DNS = dnsSvc
 	go sg.Run(ctx)
 
-	defer func() { _ = scout.Stop() }()
 	srv := &http.Server{
 		Addr: cfg.Listen,
 		Handler: api.NewRouter(api.Deps{
-			Keenetic: keenetic.New(cfg.Plane.RCI),
-			Version:  version, Commit: commit, Engines: reg, Hub: hub, Ctl: ctl, Plane: pm, Suggest: sg,
+			Keenetic: keeneticAPI, Devices: devices,
+			Version: version, Commit: commit, Engines: reg, Hub: hub, Ctl: ctl, Plane: pm, Suggest: sg,
 			WebRoot: cfg.WebRoot, Token: cfg.APIToken, Auth: guard, Logs: logs, Debug: dbg,
 			Node:   nd,
 			Update: upd, DNS: dnsSvc, Warp: warpMux, Life: ctx,
-			Scout: scout,
+			Scout: scout, ScoutDisabled: scoutDisabled,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      30 * time.Second,

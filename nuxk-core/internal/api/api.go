@@ -29,25 +29,27 @@ import (
 )
 
 type Deps struct {
-	Keenetic *keenetic.Backend
-	Version  string
-	Commit   string
-	Engines  *engine.Registry
-	Hub      *core.Hub
-	Ctl      *core.Controller // every state change goes through it — see core.Controller
-	Plane    *plane.Manager   // nil when PLANE is off
-	Suggest  *suggest.Service // route suggestions; nil = off
-	WebRoot  string           // static nuxk-web build; "" = API only
-	Token    string           // bearer token for programs (the controller); "" = none
-	Auth     *auth.Guard      // browser login with the box's root account; nil = off
-	Node     *node.Node       // /info, /metrics
-	Logs     *logbuf.Ring     // /logs, log events on /events
-	Debug    *logbuf.Debug    // /logs/debug: debug entries in Logs for a while; nil = off
-	Update   *update.Updater  // /update: new releases, the router updated from the panel; nil = off
-	DNS      *dns.Service     // /dns: protected DNS through the tunnels; nil = off
-	Warp     *warp.Mux
-	Scout    *warpscout.Service
-	Life     context.Context
+	Devices       *DeviceScopes
+	Keenetic      *keenetic.Backend
+	Version       string
+	Commit        string
+	Engines       *engine.Registry
+	Hub           *core.Hub
+	Ctl           *core.Controller // every state change goes through it — see core.Controller
+	Plane         *plane.Manager   // nil when PLANE is off
+	Suggest       *suggest.Service // route suggestions; nil = off
+	WebRoot       string           // static nuxk-web build; "" = API only
+	Token         string           // bearer token for programs (the controller); "" = none
+	Auth          *auth.Guard      // browser login with the box's root account; nil = off
+	Node          *node.Node       // /info, /metrics
+	Logs          *logbuf.Ring     // /logs, log events on /events
+	Debug         *logbuf.Debug    // /logs/debug: debug entries in Logs for a while; nil = off
+	Update        *update.Updater  // /update: new releases, the router updated from the panel; nil = off
+	DNS           *dns.Service     // /dns: protected DNS through the tunnels; nil = off
+	Warp          *warp.Mux
+	Scout         *warpscout.Service
+	ScoutDisabled string
+	Life          context.Context
 }
 
 // Route is one API endpoint. Routes is the single list the mux is built from
@@ -60,6 +62,10 @@ type Route struct {
 
 var Routes = []Route{
 	{"GET /api/v1/nfqws2/files", false, func(d Deps) http.HandlerFunc { return d.handleNfqwsFiles }},
+	{"GET /api/v1/nfqws2/devices", false, func(d Deps) http.HandlerFunc { return d.handleDeviceScopes }},
+	{"PUT /api/v1/nfqws2/devices", false, func(d Deps) http.HandlerFunc { return d.handleDeviceScopes }},
+	{"GET /api/v1/devices/policy", false, func(d Deps) http.HandlerFunc { return d.handleHorizonDevicePolicy }},
+	{"PUT /api/v1/devices/policy", false, func(d Deps) http.HandlerFunc { return d.handleHorizonDevicePolicy }},
 	{"GET /api/v1/healthz", true, func(Deps) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})

@@ -172,7 +172,19 @@ export type WarpScoutResult = S['WarpScoutResult'];
 export type WarpScoutStatus = S['WarpScoutStatus'];
 export type WarpTunnelCheck = S['WarpTunnelCheck'];
 
+export type NfqwsDeviceSelection = S['NfqwsDevicePolicy'];
+export type NfqwsDevices = S['NfqwsDeviceScope'];
+export type HorizonDevicePolicy = S['HorizonDevicePolicy'];
+
 export const api = {
+  devicePolicy: (signal?: AbortSignal) =>
+    req<HorizonDevicePolicy>('GET', v1('/devices/policy'), undefined, signal),
+  setDevicePolicy: (excluded: string[], baseExcluded: string[]) =>
+    req<HorizonDevicePolicy>('PUT', v1('/devices/policy'), { excluded, base_excluded: baseExcluded }),
+  nfqwsDevices: (signal?: AbortSignal) =>
+    req<NfqwsDevices>('GET', v1('/nfqws2/devices'), undefined, signal),
+  setNfqwsDevices: (selection: NfqwsDeviceSelection) =>
+    req<NfqwsDevices>('PUT', v1('/nfqws2/devices'), selection),
   nfqwsFiles: (section: 'config' | 'lists' | 'scripts') =>
     req<{ name: string; group: string; read_only: boolean }[]>('GET', v1('/nfqws2/files?section=' + section)),
   nfqwsFile: (section: 'config' | 'lists' | 'scripts', name: string) =>

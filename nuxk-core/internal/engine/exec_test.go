@@ -33,13 +33,13 @@ func TestKVIgnoresStderr(t *testing.T) {
 
 // A failing script's own message reaches the error (and so the dashboard).
 func TestActionErrorCarriesOutput(t *testing.T) {
-	x := Exec{Script: script(t, `echo "Service NFQWS2 is already running" >&2; exit 1`)}
+	x := Exec{Script: script(t, `echo "file_open_test: Permission denied" >&2; echo "`+strings.Repeat("x", 500)+`"; exit 1`)}
 	err := x.Action(context.Background(), "start")
 	var se *ScriptError
 	if !errors.As(err, &se) {
 		t.Fatalf("err = %v, want *ScriptError", err)
 	}
-	if !strings.Contains(err.Error(), "already running") || !strings.Contains(err.Error(), "S99fake start") {
+	if !strings.Contains(err.Error(), "Permission denied") || !strings.Contains(err.Error(), "S99fake start") {
 		t.Errorf("err = %q", err)
 	}
 }

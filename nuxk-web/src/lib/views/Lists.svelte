@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   // «Списки»: three ways out — DPI (nfqws2), WARP (usque), VLESS (xray).
   // Edits the plane's desired lists; the router side (firmware groups, routes,
   // the nfqws2 hostlist) is shown as the plane reports it.
@@ -11,7 +12,7 @@
   const engines = $derived(new Map((status.data?.engines ?? []).map((e) => [e.kind, e])));
 
   // editable copy: domains kept as text so a paste isn't reformatted mid-edit
-  type Draft = { id: number; name: string; mode: ListMode; text: string; source?: string };
+  type Draft = { id: number; name: string; mode: ListMode; text: string; source?: string; keepEmpty?: boolean };
   let seq = 0;
   let drafts = $state<Draft[]>([]);
   let onDown = $state<OnDown>('direct');
@@ -19,24 +20,60 @@
   let dirty = $state(false);
   let saving = $state(false);
   let msg = $state<{ ok: boolean; text: string } | null>(null);
+  let baseline = $state<string | null>(null);
+  let warpRouteEnabled = $state<boolean>();
+  let loadingSavedLists = false;
+
+  const liveLists = $derived(plane?.checked_at && !plane.last_error
+    ? { lists: plane.lists ?? [], on_down: plane.on_down }
+    : null);
+  const revision = $derived(liveLists ? JSON.stringify(liveLists) : null);
+  const changedOnRouter = $derived(dirty && revision !== null && baseline !== null && revision !== baseline);
+  const warpRoute = $derived(plane?.warp_route);
+  const vlessRoute = $derived(plane?.vless_route);
+  const warpInterfaces = $derived(warpRoute?.routes ?? []);
+  const canRebindWarp = $derived(!!warpRoute?.domains?.length && (
+    warpInterfaces.length !== 1 || warpInterfaces[0].interface !== plane?.ifaces.warp ||
+    warpInterfaces[0].auto !== (plane?.on_down !== 'block')
+  ));
 
   function toDrafts(d: PlaneDesired) {
-    drafts = (d.lists ?? []).map((l) => ({ id: ++seq, name: l.name, mode: l.mode, text: l.domains.join('\n'), source: l.source }));
+    drafts = (d.lists ?? []).map((l) => ({
+      id: ++seq, name: l.name, mode: l.mode, text: l.domains.join('\n'), source: l.source,
+      keepEmpty: (l.mode === 'warp' || l.mode === 'vless') && l.domains.length === 0,
+    }));
     onDown = d.on_down ?? 'direct';
     dirty = false;
+    warpRouteEnabled = undefined;
   }
 
-  async function load() {
-    try {
-      toDrafts(await api.planeLists());
+  function load() {
+    if (liveLists) {
+      toDrafts(liveLists);
+      baseline = revision;
       loaded = true;
+    }
+  }
+
+  async function loadSavedLists() {
+    loadingSavedLists = true;
+    try {
+      const saved = await api.planeLists();
+      if (!loaded) {
+        toDrafts(saved);
+        baseline = revision;
+        loaded = true;
+      }
     } catch (e) {
-      msg = { ok: false, text: e instanceof Error ? e.message : String(e) };
+      if (!loaded) msg = { ok: false, text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      loadingSavedLists = false;
     }
   }
 
   $effect(() => {
-    if (plane && !loaded) void load();
+    if (revision !== null && (!loaded || (!dirty && !saving && baseline !== revision))) untrack(load);
+    else if (plane && !loaded && !loadingSavedLists) void loadSavedLists();
   });
 
   function add(mode: ListMode) {
@@ -54,19 +91,23 @@
     const lists: PlaneList[] = [];
     for (const d of drafts) {
       const domains = splitDomains(d.text);
-      if (domains.length) lists.push({ name: d.name.trim() || modeTitle(d.mode), mode: d.mode, domains, source: d.source });
+      if (domains.length || d.keepEmpty) {
+        lists.push({ name: d.name.trim() || modeTitle(d.mode), mode: d.mode, domains, source: d.source });
+      }
     }
-    return { lists, on_down: onDown };
+    return { lists, on_down: onDown, warp_route_enabled: warpRouteEnabled };
   }
 
   async function save() {
     saving = true;
     msg = null;
+    const before = revision;
     try {
       const d = desired();
       await api.setPlaneLists(d);
+      baseline = before;
       toDrafts(d);
-      msg = { ok: true, text: 'Сохранено. nuxk пересчитает план за пару секунд.' };
+      msg = { ok: true, text: 'Сохранено. Статус применения обновится автоматически.' };
       setTimeout(refresh, 1500);
     } catch (e) {
       msg = { ok: false, text: e instanceof Error ? e.message : String(e) };
@@ -77,12 +118,17 @@
 
   async function importGroup(group: string, mode: ListMode) {
     msg = null;
+    const before = revision;
+    saving = true;
     try {
       toDrafts(await api.planeImport([group], mode));
+      baseline = before;
       msg = { ok: true, text: `«${group}» скопирован в ${modeTitle(mode)}. Пока домены есть и в старом списке, они в «Конфликтах».` };
       setTimeout(refresh, 1500);
     } catch (e) {
       msg = { ok: false, text: e instanceof Error ? e.message : String(e) };
+    } finally {
+      saving = false;
     }
   }
 
@@ -145,8 +191,8 @@
       <span class="spacer"></span>
       <span class="hint">Туннель упал:</span>
       <div class="seg" role="group" aria-label="Если туннель упал">
-        <button class:on={onDown === 'direct'} onclick={() => setOnDown('direct')}>напрямую</button>
-        <button class:on={onDown === 'block'} onclick={() => setOnDown('block')}>блокировать</button>
+        <button class:on={onDown === 'direct'} disabled={!loaded || saving} onclick={() => setOnDown('direct')}>напрямую</button>
+        <button class:on={onDown === 'block'} disabled={!loaded || saving} onclick={() => setOnDown('block')}>блокировать</button>
       </div>
     </div>
     <p class="hint">
@@ -216,7 +262,7 @@
             </div>
           {/if}
         {/each}
-        <button class="ghost sm add" onclick={() => add(m.mode)}>+ список</button>
+        <button class="ghost sm add" disabled={!loaded || saving} onclick={() => add(m.mode)}>+ список</button>
         {#if m.mode === 'warp'}
           <p class="hint">cloudflareclient.com автоматически добавляется в DPI — «WARP через nfqws».</p>
         {/if}
@@ -224,9 +270,12 @@
     {/each}
   </div>
 
+  {#if changedOnRouter}
+    <p class="hint" role="status">Списки изменились на роутере. Можно загрузить новую версию или сохранить свой вариант.</p>
+  {/if}
   <div class="row savebar">
-    <button onclick={save} disabled={saving || !dirty}>{saving ? 'Сохраняю…' : 'Сохранить списки'}</button>
-    {#if dirty}<button class="ghost" onclick={load}>Отменить</button>{/if}
+    <button onclick={save} disabled={!loaded || saving || !dirty}>{saving ? 'Сохраняю…' : changedOnRouter ? 'Сохранить мой вариант' : 'Сохранить списки'}</button>
+    {#if dirty}<button class="ghost" onclick={load} disabled={saving || !liveLists}>{changedOnRouter ? 'Загрузить с роутера' : 'Отменить'}</button>{/if}
     {#if msg}<span class={msg.ok ? 'ok-text' : 'err-text'}>{msg.text}</span>{/if}
   </div>
 
@@ -242,7 +291,24 @@
         <dt>последнее изменение</dt><dd>{ago(plane.applied_at)}</dd>
         <dt>при падении туннеля</dt><dd>{plane.on_down === 'block' ? 'блокировать' : 'напрямую'}</dd>
         <dt>DPI-список nfqws2</dt><dd>{(plane.desync ?? []).length} доменов{plane.desync_ok ? ' · передан' : ''}</dd>
+        {#each [{ name: 'WARP', route: warpRoute }, { name: 'VLESS', route: vlessRoute }] as { name, route } (name)}
+          {#if route?.group_present || route?.routes?.length}
+            <dt>маршрут {name} в Keenetic</dt>
+            <dd>
+              {#each route.routes ?? [] as row, index (row.index ?? index)}
+                <div>{row.interface || 'Любой'} · автоматически {row.auto ? 'да' : 'нет'}</div>
+              {:else}
+                Выключен
+              {/each}
+            </dd>
+          {/if}
+        {/each}
       </dl>
+      {#if canRebindWarp}
+        <button class="ghost sm" disabled={saving || dirty || !loaded} onclick={() => { warpRouteEnabled = true; void save(); }}>
+          Назначить маршрут через выбранный WARP
+        </button>
+      {/if}
       {#if plane.last_error}<p class="err-text">{plane.last_error}</p>{/if}
       {#each plane.warnings ?? [] as w}<p class="hint warnline">⚠ {w}</p>{/each}
 
@@ -319,7 +385,7 @@
                   {:else}
                     <div class="row">
                       {#each MODES as m (m.mode)}
-                        <button class="ghost sm" onclick={() => importGroup(f.group, m.mode)}>{m.title}</button>
+                        <button class="ghost sm" disabled={!loaded || dirty || saving} onclick={() => importGroup(f.group, m.mode)}>{m.title}</button>
                       {/each}
                     </div>
                   {/if}

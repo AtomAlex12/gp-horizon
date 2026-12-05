@@ -11,7 +11,10 @@
   type RecoveryId = keyof typeof recoveryNames;
   const e = $derived(status.data?.engines.find((engine) => engine.kind === 'usque'));
   const plane = $derived(planeOf(status.data));
-  const domains = $derived([...new Set((plane?.lists ?? []).filter((list) => list.mode === 'warp').flatMap((list) => list.domains))]);
+  const nativeRoute = $derived(plane?.warp_route);
+  const domains = $derived(nativeRoute
+    ? (nativeRoute.domains ?? [])
+    : [...new Set((plane?.lists ?? []).filter((list) => list.mode === 'warp').flatMap((list) => list.domains))]);
   let warp = $state<WarpTransportStatus | null>(null);
   let scout = $state<WarpScoutStatus | null>(null);
   let scanStatusStale = $state(false);
@@ -47,6 +50,9 @@
     if (!domains.length) return 'Список пуст';
     if (!plane.apply) return 'Только план';
     if (plane.last_error) return 'Ошибка применения списков';
+    if (nativeRoute) {
+      return nativeRoute.routes?.map((row) => row.interface).join(', ') || 'Маршрут выключен';
+    }
     if (!route) return 'Маршрут не найден';
     if (plane.pending?.some((op) => op.group === route.name)) return 'Ожидает применения';
     return route.interface;
@@ -55,7 +61,8 @@
   const scoutInstallRunning = $derived(startingInstall === 'scout' || scoutRun?.state === 'running');
   const installRunning = $derived(components?.run?.state === 'running');
   const locked = $derived(operation !== null || warp?.pending === true || scoutInstallRunning);
-  const scoutRecovery = $derived(scout?.available === false || needsRecovery('scout'));
+  const scoutUnavailable = $derived(scout?.unavailable_reason);
+  const scoutRecovery = $derived(!scoutUnavailable && (scout?.available === false || needsRecovery('scout')));
   const nativeReady = $derived(warp?.available === true && !!warp.native_interface);
   const nativeConfigured = $derived(nativeReady && warp?.profile_configured !== false);
   const userspaceReady = $derived(warp?.available === true && !warp.native_interface);
@@ -397,7 +404,9 @@
   </details>
 {/if}
 
-{#if subpage === 'scout'}
+{#if subpage === 'scout' && scoutUnavailable}
+  <section class="card"><p role="status">{scoutUnavailable}.</p></section>
+{:else if subpage === 'scout'}
   <WarpScoutView {scout} {scanStatusStale} update={updateScout}
     activeProfile={selected === 'usque' ? activeUSQUEProfile?.id : activeNativeProfile?.id}
     activeProbeAt={current?.probe_at} activeProbeOK={probe?.ok}
@@ -496,7 +505,7 @@
     {:else}
       <p class="hint">Ожидаем статус WireGuard Keenetic.</p>
     {/if}
-    {#if !userspaceReady}
+    {#if !userspaceReady && !scoutUnavailable}
       <div class="row warp-actions">
         <button type="button" class="ghost" onclick={() => { subpage = 'scout'; }}>Подобрать профиль</button>
         {#if nativeConfigured && selected !== 'amneziawg'}
@@ -551,7 +560,12 @@
     <span class="spacer"></span>
     <button class="ghost sm" type="button" onclick={() => go('lists')}>Списки →</button>
   </div>
-  <dl class="kv"><dt>Маршрутизация</dt><dd>{routeLabel}</dd></dl>
+  <dl class="kv">
+    <dt>Маршрутизация</dt><dd>{routeLabel}</dd>
+    {#if nativeRoute?.routes?.length === 1}
+      <dt>Добавлять автоматически</dt><dd>{nativeRoute.routes[0].auto ? 'да' : 'нет'}</dd>
+    {/if}
+  </dl>
   {#if !plane}<p class="hint">Маршрутизация WARP недоступна.</p>
   {:else if domains.length}
     <div class="row">{#each domains as domain (domain)}<span class="chip mono domain">{domain}</span>{/each}</div>

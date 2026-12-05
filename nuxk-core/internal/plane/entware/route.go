@@ -36,11 +36,12 @@ type routeDriver interface {
 }
 
 type Routing struct {
-	Addr      string
-	RouterDNS string
-	Script    routeDriver
-	RCI       scopedRCI
-	Store     plane.Store
+	Addr        string
+	RouterDNS   string
+	Script      routeDriver
+	RCI         scopedRCI
+	Store       plane.Store
+	CheckPolicy func() error
 
 	mu         sync.RWMutex
 	names      []string
@@ -70,6 +71,11 @@ func DedicatedAddress(addr string) bool {
 }
 
 func (r *Routing) Check(ctx context.Context) error {
+	if r.CheckPolicy != nil {
+		if err := r.CheckPolicy(); err != nil {
+			return err
+		}
+	}
 	if !DedicatedAddress(r.Addr) {
 		return errors.New("DNS WARP: укажите WARP_AWG_DNS_ADDR как локальный IPv4-адрес роутера и отдельный порт")
 	}
@@ -85,6 +91,11 @@ func (r *Routing) Check(ctx context.Context) error {
 // Set reconciles the AWG group's registrations. Names describes the intent;
 // only Owned proves that this agent added a binding to the dedicated address.
 func (r *Routing) Set(ctx context.Context, names []string, block bool) error {
+	if len(names) != 0 && r.CheckPolicy != nil {
+		if err := r.CheckPolicy(); err != nil {
+			return err
+		}
+	}
 	var state journal
 	if err := r.Store.LoadJSON(registration, &state); err != nil {
 		return err

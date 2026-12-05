@@ -13,6 +13,10 @@ import (
 
 const managedDescription = "Horizon-WARP-Managed"
 
+// Keenetic policies can permit only global interfaces. Use the lowest
+// positive priority for a Horizon-managed tunnel.
+const managedGlobalPriority = "1"
+
 var (
 	errNativeOccupied = errors.New("интерфейс WireGuard Keenetic занят другим подключением")
 	errNativeMissing  = errors.New("выберите и примените профиль WARPSCOUT, чтобы создать WireGuard Keenetic")
@@ -31,6 +35,9 @@ func NewManaged(ctx context.Context, savedID string) (*Adapter, error) {
 }
 
 func newManaged(ctx context.Context, savedID string, inventory func(context.Context) (map[string]nativeInterface, error), run func(context.Context, string) (string, error)) (*Adapter, error) {
+	if err := checkVersion(ctx, run); err != nil {
+		return nil, err
+	}
 	entries, err := inventory(ctx)
 	if err != nil || len(entries) == 0 {
 		return nil, errNativeSnapshot
@@ -70,33 +77,15 @@ func newManaged(ctx context.Context, savedID string, inventory func(context.Cont
 	}
 	a := New(id, "nwg"+strings.TrimPrefix(id, "Wireguard"))
 	a.run = run
-	if owned == "" {
-		if err := a.checkImportVersion(ctx); err != nil {
-			return nil, err
-		}
-	}
 	a.inventory = inventory
 	a.configured.Store(owned != "")
 	return a, nil
 }
 
 func readNativeInventory(ctx context.Context) (map[string]nativeInterface, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:79/rci/show/interface", nil)
-	if err != nil {
-		return nil, errNativeSnapshot
-	}
-	response, err := nativeRCIClient.Do(req)
-	if err != nil {
-		return nil, errNativeSnapshot
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, errNativeSnapshot
-	}
-	const limit = 1 << 20
-	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	data, err := readNativeRCI(ctx, "show/interface")
 	var entries map[string]nativeInterface
-	if err != nil || len(data) > limit || json.Unmarshal(data, &entries) != nil || len(entries) == 0 {
+	if err != nil || json.Unmarshal(data, &entries) != nil || len(entries) == 0 {
 		return nil, errNativeSnapshot
 	}
 	typed := false
@@ -112,33 +101,65 @@ func readNativeInventory(ctx context.Context) (map[string]nativeInterface, error
 	return entries, nil
 }
 
+func readNativeInterface(ctx context.Context, id string) ([]byte, error) {
+	return readNativeRCI(ctx, "show/interface/"+id)
+}
+
+func readNativeRCI(ctx context.Context, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:79/rci/"+path, nil)
+	if err != nil {
+		return nil, errNativeSnapshot
+	}
+	response, err := nativeRCIClient.Do(req)
+	if err != nil {
+		return nil, errNativeSnapshot
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, errNativeSnapshot
+	}
+	const limit = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+	if err != nil || len(data) > limit {
+		return nil, errNativeSnapshot
+	}
+	return data, nil
+}
+
 func managedWireguard(entry nativeInterface) bool {
 	return strings.EqualFold(entry.Type, "Wireguard") && entry.Description == managedDescription
 }
 
 func (a *Adapter) Provisionable() bool { return a.inventory != nil }
 
-func (a *Adapter) managedPresent(ctx context.Context) (bool, error) {
+func (a *Adapter) readNativeSlot(ctx context.Context) (nativeInterface, bool, error) {
 	entries, err := a.inventory(ctx)
 	if err != nil || len(entries) == 0 {
-		return false, errNativeSnapshot
+		return nativeInterface{}, false, errNativeSnapshot
 	}
 	for id := range entries {
 		if id != a.id && strings.EqualFold(id, a.id) {
-			a.configured.Store(false)
-			a.profileID.Store(nil)
-			return false, errNativeOccupied
+			return nativeInterface{}, false, errNativeOccupied
 		}
 	}
-	if entry, found := entries[a.id]; found && managedWireguard(entry) {
+	entry, found := entries[a.id]
+	return entry, found, nil
+}
+
+func (a *Adapter) managedPresent(ctx context.Context) (bool, error) {
+	entry, found, err := a.readNativeSlot(ctx)
+	if err == errNativeSnapshot {
+		return false, err
+	}
+	if found && managedWireguard(entry) {
 		return true, nil
 	}
 	a.configured.Store(false)
 	a.profileID.Store(nil)
-	if _, found := entries[a.id]; found {
+	if found {
 		return false, errNativeOccupied
 	}
-	return false, nil
+	return false, err
 }
 
 func (a *Adapter) confirmVacant(ctx context.Context) error {
@@ -171,22 +192,34 @@ func (a *Adapter) confirmVacant(ctx context.Context) error {
 }
 
 func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []byte, target nativeProfile) (func() error, func() error) {
-	attempted := false
-	prefix := "interface " + a.id + " "
+	var attempted, created, marked bool
+	create := "interface " + a.id
 	stage := func() error {
 		if err := a.confirmVacant(ctx); err != nil {
 			return err
 		}
 		attempted = true
-		// Describing the new ID creates and marks it in the same CLI command.
-		if err := a.writeProfileCommand(ctx, prefix+"description "+managedDescription); err != nil {
+		// KeeneticOS rejects description commands until the interface exists.
+		if err := a.writeProfileCommand(ctx, create); err != nil {
+			return errNativeWrite
+		}
+		entry, found, err := a.readNativeSlot(ctx)
+		if err != nil || !found {
+			return errNativeSnapshot
+		}
+		if !strings.EqualFold(entry.Type, "Wireguard") || entry.Description != "" {
+			return errNativeOccupied
+		}
+		created = true
+		if err := a.writeProfileCommand(ctx, create+" description "+managedDescription); err != nil {
 			return errNativeWrite
 		}
 		present, err := a.managedPresent(ctx)
 		if err != nil || !present {
 			return errNativeSnapshot
 		}
-		if err := a.applyImportedProfile(ctx, config, target, ""); err != nil {
+		marked = true
+		if err := a.applyImportedProfile(ctx, config, target, managedGlobalPriority); err != nil {
 			return err
 		}
 		a.configured.Store(true)
@@ -199,17 +232,27 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 		}
 		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		present, err := a.managedPresent(recovery)
+		entry, present, err := a.readNativeSlot(recovery)
 		if err != nil {
 			return errNativeCleanup
 		}
 		if present {
-			// A stage failure can precede the switch engine's own Stop call.
-			// Recheck ownership after trying to stop before deleting a slot.
-			_ = a.Stop(recovery)
-			present, err = a.managedPresent(recovery)
-			if err != nil {
+			// Creation must be acknowledged and the empty slot observed.
+			// It can still be blank if marking failed.
+			hasMarker := managedWireguard(entry)
+			unmarked := !marked && strings.EqualFold(entry.Type, "Wireguard") && entry.Description == ""
+			if !created || (!hasMarker && !unmarked) {
+				a.configured.Store(false)
+				a.profileID.Store(nil)
 				return errNativeCleanup
+			}
+			if hasMarker {
+				// The importer can leave the interface running on failure.
+				_ = a.Stop(recovery)
+				present, err = a.managedPresent(recovery)
+				if err != nil {
+					return errNativeCleanup
+				}
 			}
 			if present {
 				_ = a.writeProfileCommand(recovery, "no interface "+a.id)
@@ -218,6 +261,8 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 				}
 			}
 		}
+		a.configured.Store(false)
+		a.profileID.Store(nil)
 		attempted = false
 		return nil
 	}
