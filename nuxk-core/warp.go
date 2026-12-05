@@ -27,20 +27,28 @@ type warpWiring struct {
 	userspace bool
 }
 
-func makeWarp(cfg config.Config, saved plane.Desired) warpWiring {
-	return makeWarpWithDiscovery(cfg, saved, keeneticwg.NewManaged)
+func makeWarp(cfg config.Config, saved plane.Desired, firmwareErr error) warpWiring {
+	return makeWarpWithDiscovery(cfg, saved, firmwareErr, keeneticwg.NewManaged)
 }
 
-func makeWarpWithDiscovery(cfg config.Config, saved plane.Desired, discover func(context.Context, string) (*keeneticwg.Adapter, error)) warpWiring {
+func makeWarpWithDiscovery(cfg config.Config, saved plane.Desired, firmwareErr error, discover func(context.Context, string) (*keeneticwg.Adapter, error)) warpWiring {
 	w := warpWiring{addr: cfg.WarpAWGDNSAddr()}
 	if _, err := os.Stat(cfg.Engines.Usque); err != nil {
 		return w
 	}
+	if firmwareErr != nil && (saved.WarpTransport != plane.WarpAWG || saved.WarpNativeIface != "") {
+		w.mux = warp.New(usque.New(cfg.Engines.Usque), nil, plane.WarpUSQUE)
+		w.mux.ConfigureUnavailable(firmwareErr.Error())
+		return w
+	}
 	var adapter engine.Engine
 	var reason string
-	native := keeneticwg.New(cfg.WarpNativeIface, cfg.WarpNativeDevice)
+	var native *keeneticwg.Adapter
+	if firmwareErr == nil {
+		native = keeneticwg.New(cfg.WarpNativeIface, cfg.WarpNativeDevice)
+	}
 	var nativeErr error
-	if cfg.WarpNativeIface == "" && cfg.WarpNativeDevice == "" &&
+	if firmwareErr == nil && cfg.WarpNativeIface == "" && cfg.WarpNativeDevice == "" &&
 		cfg.Plane.Backend == "keenetic" && cfg.Plane.Apply && cfg.Plane.IfaceWarp != "" &&
 		(saved.WarpTransport != plane.WarpAWG || saved.WarpNativeIface != "") {
 		native, nativeErr = discover(context.Background(), saved.WarpNativeIface)

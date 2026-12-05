@@ -54,9 +54,8 @@ type Config struct {
 	WarpScoutCommand                  string // WARP_SCOUT_COMMAND; absolute path to the CLI
 }
 
-// PlaneConfig drives the routing plane (internal/plane). Off unless PLANE is
-// set; plan-only unless PLANE_APPLY=1 — a fresh install never changes the
-// router's routing by itself.
+// PlaneConfig drives the routing plane (internal/plane). It is off unless
+// PLANE is set. The router installer enables PLANE_APPLY in a new config.
 type PlaneConfig struct {
 	Backend    string        // PLANE: "" / off | keenetic
 	RCI        string        // PLANE_RCI: KeeneticOS RCI base URL

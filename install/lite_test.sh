@@ -126,7 +126,10 @@ cat >"$BIN/ndmc" <<EOF
 echo "\$2" >>"$ROOT/ndmc.log"
 D="$ROOT/ndm"
 case "\$2" in
-"show version") echo '   release: 5.01'; echo '     model: Keenetic Test' ;;
+"show version")
+    [ "\${TEST_KOS-}" != unavailable ] || exit 1
+    echo "   release: \${TEST_KOS-5.02.C.0.0-2}"
+    echo '     model: Keenetic Test' ;;
 "show interface "*) f="\$D/\${2#show interface }"; [ -f "\$f" ] || exit 1; echo "  description: \$(cat "\$f")" ;;
 "interface "*" description "*) r=\${2#interface }; mkdir -p "\$D"; echo "\${r#* description }" >"\$D/\${r%% *}" ;;
 "no interface "*) rm -f "\$D/\${2#no interface }" ;;
@@ -144,6 +147,7 @@ cat >"$BIN/curl" <<EOF
 case "\$*" in
 */api/v1/healthz*) grep -q BROKEN "$NUXK_ROOT/opt/usr/bin/nuxk-core" 2>/dev/null && exit 7; echo '{"status":"ok"}'; exit 0 ;;
 *:79/rci/*) echo "\$*" >>"$ROOT/rci.log"; echo '{}'; exit 0 ;;
+*/warpscout-*) echo requested >>"$ROOT/scout-downloads" ;;
 esac
 exec "$REAL_CURL" "\$@"
 EOF
@@ -171,6 +175,8 @@ SH="${SH:-sh}" # the shell under test: SH="busybox sh" is the router's
 lite() { $SH "$LITE" "$@" >"$ROOT/out" 2>&1; }
 SCOUT=$(f /opt/libexec/nuxk/warpscout)
 scout_version() { if [ -x "$SCOUT" ]; then "$SCOUT" version; else echo absent; fi; }
+: >"$ROOT/scout-downloads"
+scout_downloads() { has "$ROOT/scout-downloads" requested; }
 
 release 0.3.0 '' 0.16.0
 
@@ -196,7 +202,9 @@ C=$(f /opt/etc/nuxk/nuxk.conf)
 check "conf: LAN address" "$(has "$C" 'LISTEN="192.168.9.1:4141"')" "1"
 check "conf: nfqws2 wired" "$(has "$C" 'ENGINE_NFQWS2="/opt/etc/nuxk/engines/S51nfqws2-nuxk"')" "1"
 check "conf: no WARP" "$(has "$C" 'ENGINE_USQUE=""')" "1"
-check "conf: plan only" "$(has "$C" '^PLANE_APPLY="0"')" "1"
+check "conf: routing applied by default" "$(has "$C" '^PLANE_APPLY="1"')" "1"
+check "conf: active routing reported" "$(has "$ROOT/out" 'маршрутизация списков включена (PLANE_APPLY="1")')" "1"
+check "conf: no plan-only warning" "$(has "$ROOT/out" 'Маршрутизация списков выключена')" "0"
 TOKEN=$(sed -n 's/^API_TOKEN="\(.*\)"/\1/p' "$C")
 check "conf: a 128-bit token" "${#TOKEN}" "32"
 check "conf: the token is hex" "$(echo "$TOKEN" | grep -c '^[0-9a-f]*$')" "1"
@@ -216,6 +224,7 @@ lite --yes
 check "rerun: nothing to install" "$(has "$ROOT/out" 'всё уже стоит')" "1"
 check "rerun: the command comes back" "$(has "$(f /opt/bin/nuxk)" 'VERSION="0.3.0"')" "1"
 check "rerun: signature checked by the agent" "$(has "$ROOT/out" 'подпись релиза ✓ SHA256:test-key')" "1"
+check "rerun: automatic application kept" "$(has "$C" '^PLANE_APPLY="1"')" "1"
 
 # 4. WARP and VLESS by name; usque sits on OpkgTun0, someone's own VPN on OpkgTun1
 mkdir -p "$ROOT/ndm" && echo usque >"$ROOT/ndm/OpkgTun0" && echo my-vpn >"$ROOT/ndm/OpkgTun1"
@@ -261,6 +270,9 @@ nuxk() { $SH "$(f /opt/bin/nuxk)" "$@" >"$ROOT/out" 2>&1; }
 RUN="$ROOT/update-run"
 panel() { NUXK_STATUS=$RUN NUXK_FROM=$1 NUXK_STARTED=1700000000 nuxk update --yes; }
 agent() { "$(f /opt/usr/bin/nuxk-core)" -version | cut -d' ' -f2; }
+# Explicit plan-only mode is a user choice: updates must keep it verbatim.
+sed 's/^PLANE_APPLY="1"/PLANE_APPLY="0"/' "$C" >"$ROOT/plan-only.conf"
+cp "$ROOT/plan-only.conf" "$C"
 release 0.3.1 '' 0.16.1
 panel 0.3.0 || { cat "$ROOT/out"; exit 1; }
 [ -n "${SHOW:-}" ] && cat "$ROOT/out"
@@ -271,6 +283,9 @@ check "update: the old web kept" "$(has "$(f /opt/var/lib/nuxk/prev/web/index.ht
 check "update: new web" "$(has "$(f /opt/share/www/nuxk/index.html)" 'nuxk 0.3.1')" "1"
 check "update: new command" "$(has "$(f /opt/bin/nuxk)" 'VERSION="0.3.1"')" "1"
 check "update: config as it was" "$(has "$C" "API_TOKEN=\"$TOKEN\"")/$(has "$C" 'PLANE_IFACE_VLESS="OpkgTun2"')" "1/1"
+check "update: explicit plan-only kept" "$(has "$C" '^PLANE_APPLY="0"')" "1"
+check "update: complete config unchanged" "$(cmp -s "$ROOT/plan-only.conf" "$C" && echo yes)" "yes"
+check "update: explicit plan-only explained" "$(has "$ROOT/out" 'Маршрутизация списков выключена')" "1"
 check "update: the agent started without the installer's variables" "$(cat "$(f /opt/var/run/nuxk.running.env)")" ""
 check "update: the panel sees it done" "$(sed -n 's/^state //p' "$RUN")/$(sed -n 's/^from //p' "$RUN")/$(sed -n 's/^to //p' "$RUN")/$(sed -n 's/^started //p' "$RUN")" "done/0.3.0/0.3.1/1700000000"
 check "update: no temp left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
@@ -358,7 +373,7 @@ check "uninstall: bundled WARPSCOUT gone" "$(scout_version)" "absent"
 
 # 14. an xray that dies at start (Go 1.26 on a 3.4 kernel): a whole install
 # skips VLESS and goes on; asked for by name, it's a failure
-release 0.3.4
+release 0.3.4 '' 0.16.0
 rm -f "$(f /opt/sbin/xray)"
 BADX="$ROOT/xtls-bad"
 mkdir -p "$BADX/v26.3.27"
@@ -366,7 +381,10 @@ printf '#!/bin/sh\necho "futexwakeup addr=0x486032c returned -89" >&2\nexit 2\n'
 "$PY" -c "import zipfile,sys; z=zipfile.ZipFile(sys.argv[1],'w'); z.write(sys.argv[2],'xray'); z.close()" \
     "$BADX/v26.3.27/Xray-linux-64.zip" "$ROOT/xray-bad"
 BADSUM=$(sha256sum "$BADX/v26.3.27/Xray-linux-64.zip" | cut -d' ' -f1)
-XRAY_BASE_URL=$(furl "$BADX") XRAY_TEST_SUM=$BADSUM lite --yes --with-vless || { cat "$ROOT/out"; exit 1; }
+downloads=$(scout_downloads)
+TEST_KOS=5.01.C.0.0-2 XRAY_BASE_URL=$(furl "$BADX") XRAY_TEST_SUM=$BADSUM lite --yes --with-vless || { cat "$ROOT/out"; exit 1; }
+check "old firmware: fresh Horizon skips Scout download" "$(scout_version)/$(scout_downloads)" "absent/$downloads"
+check "old firmware: installer explains the Scout requirement" "$(has "$ROOT/out" 'KeeneticOS 5.2.0 или новее')" "1"
 check "bad xray: VLESS skipped, said why" "$(has "$ROOT/out" 'xray 26.3.27 не запускается на этом роутере (x64-3.2) — VLESS пропускаю')" "1"
 check "bad xray: said again at the end" "$(has "$ROOT/out" 'VLESS пропущен: xray 26.3.27 не запускается на этом роутере — повторить: nuxk vless')" "1"
 check "bad xray: the rest installed and started" "$(agent)/$(has "$ROOT/out" 'nuxk-core отвечает')" "0.3.4/1"
@@ -382,7 +400,7 @@ grep -l nuxk-vless "$ROOT"/ndm/* | xargs rm -f # the router never had ours
 rm -f "$(f /opt/sbin/xray)"
 saved=$(has "$ROOT/ndm.saved" saved)
 touch "$ROOT/ndm.refuse"
-NUXK_STATUS="$ROOT/run-status" lite --yes --with-vless || { cat "$ROOT/out"; exit 1; }
+TEST_KOS=5.01.C.0.0-2 NUXK_STATUS="$ROOT/run-status" lite --yes --with-vless || { cat "$ROOT/out"; exit 1; }
 [ -n "${SHOW:-}" ] && cat "$ROOT/out"
 check "no OpkgTun: the panel told, next to done" "$(grep -c -e '^state done' -e '^message .* · VLESS пропущен: Keenetic не создал интерфейс OpkgTun' "$ROOT/run-status")" "2"
 check "no OpkgTun: xray gone too (35 MB)" "$([ -e "$(f /opt/sbin/xray)" ] && echo there || echo gone)" "gone"
@@ -396,7 +414,7 @@ rm -f "$ROOT/ndm.refuse"
 # installs it again instead of "already there", and says the interface is missing
 rm -f "$ROOT/ndm/OpkgTun0"
 : >"$ROOT/opkg.log"
-$SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; exit 1; }
+TEST_KOS=5.01.C.0.0-2 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; exit 1; }
 check "warp, no interface: installed again" "$(has "$ROOT/opkg.log" 'usque-keenetic-x86_64.ipk')/$(has "$ROOT/out" 'WARP уже стоит')" "1/0"
 check "warp, no interface: said so" "$(has "$ROOT/out" 'интерфейса OpkgTun0 в Keenetic нет')" "1"
 echo usque >"$ROOT/ndm/OpkgTun0"
@@ -423,6 +441,30 @@ rm -f "$REL/warpscout-x86_64"
 nuxk update --yes || { cat "$ROOT/out"; exit 1; }
 check "scout download failed: core updated, old Scout kept" "$(agent)/$(scout_version)" "0.3.8/0.16.0"
 check "scout download failed: no temporary files left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
+
+# 19. Scout requires KeeneticOS 5.2. An older router still updates and rolls
+# back the core with its existing config and Scout backup intact.
+release 0.3.9 '' 0.17.0
+downloads=$(scout_downloads)
+cp "$C" "$ROOT/pre-scout-update.conf"
+TEST_KOS=5.01.C.0.0-2 nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "old firmware: core updates without downloading or replacing Scout" "$(agent)/$(scout_version)/$(scout_downloads)" "0.3.9/0.16.0/$downloads"
+check "old firmware: update explains the Scout requirement" "$(has "$ROOT/out" 'KeeneticOS 5.2.0 или новее')" "1"
+TEST_KOS=5.01.C.0.0-2 nuxk scout --yes && check "old firmware: existing Scout reported unsupported" "exit 0" "exit 1"
+check "old firmware: command retains existing Scout" "$(scout_version)" "0.16.0"
+TEST_KOS=5.01.C.0.0-2 nuxk rollback --yes || { cat "$ROOT/out"; exit 1; }
+check "old firmware: rollback keeps the Scout backup" "$(agent)/$(scout_version)" "0.3.8/0.16.0"
+check "old firmware: original configuration unchanged" "$(cmp -s "$ROOT/pre-scout-update.conf" "$C" && echo yes)" "yes"
+
+rm -f "$SCOUT"
+release 0.3.8 '' 0.17.0
+for kos in 5.01.C.0.0-2 unavailable 5.02broken; do
+    TEST_KOS=$kos nuxk scout --yes && check "$kos: direct Scout install fails" "exit 0" "exit 1"
+    check "$kos: command reports firmware requirement" "$(has "$ROOT/out" 'KeeneticOS 5.2.0 или новее')" "1"
+    check "$kos: direct install skips Scout download" "$(scout_version)/$(scout_downloads)" "absent/$downloads"
+done
+TEST_KOS=5.02.C.0.0-2 nuxk scout --yes || { cat "$ROOT/out"; exit 1; }
+check "Hopper firmware: direct Scout install succeeds" "$(scout_version)" "0.17.0"
 
 [ "$fail" = 0 ] && echo "all lite installer tests passed"
 exit "$fail"

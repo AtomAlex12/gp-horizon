@@ -49,7 +49,7 @@ func (e Exec) run(ctx context.Context, stdin string, args ...string) (string, st
 	}
 	debugRun(e.Script, args, start, err, stdout.String(), stderr.String())
 	if err != nil {
-		err = &ScriptError{Script: e.Script, Args: args, Err: err, Output: tail(stderr.String()+stdout.String(), 400)}
+		err = &ScriptError{Script: e.Script, Args: args, Err: err, Output: tail(stdout.String()+"\n"+stderr.String(), 400)}
 	}
 	return stdout.String(), stderr.String(), err
 }
@@ -64,7 +64,7 @@ func debugRun(script string, args []string, start time.Time, err error, stdout, 
 	}
 	attrs := []any{"script", filepath.Base(script), "args", strings.Join(args, " "), "took", time.Since(start).Round(time.Millisecond)}
 	if err != nil {
-		attrs = append(attrs, "err", err.Error(), "out", tail(stderr+stdout, 300))
+		attrs = append(attrs, "err", err.Error(), "out", tail(stdout+"\n"+stderr, 300))
 	} else if s := tail(stderr, 200); s != "" {
 		attrs = append(attrs, "stderr", s)
 	}

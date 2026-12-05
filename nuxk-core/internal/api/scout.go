@@ -47,6 +47,10 @@ func scoutError(w http.ResponseWriter, err error) {
 
 func (d Deps) scoutReady(w http.ResponseWriter) bool {
 	w.Header().Set("Cache-Control", "no-store")
+	if d.ScoutDisabled != "" {
+		writeErr(w, http.StatusConflict, "scout_firmware_unsupported", d.ScoutDisabled)
+		return false
+	}
 	if d.Scout == nil {
 		scoutError(w, warpscout.ErrUnavailable)
 		return false
@@ -55,6 +59,13 @@ func (d Deps) scoutReady(w http.ResponseWriter) bool {
 }
 
 func (d Deps) handleScout(w http.ResponseWriter, _ *http.Request) {
+	if d.ScoutDisabled != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, warpscout.Status{
+			Profiles: []warpscout.Profile{}, UnavailableReason: d.ScoutDisabled,
+		})
+		return
+	}
 	if d.scoutReady(w) {
 		writeJSON(w, http.StatusOK, d.Scout.Status())
 	}

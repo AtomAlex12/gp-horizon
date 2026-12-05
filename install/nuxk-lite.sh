@@ -11,7 +11,7 @@
 #                     the old version back by itself if the new one won't start
 #   nuxk rollback     the version before the last update, back
 #   nuxk warp         add WARP (usque)       nuxk vless   add VLESS (xray)
-#   nuxk scout        add WARPSCOUT on ARM64 and x86-64
+#   nuxk scout        add WARPSCOUT on KeeneticOS 5.2+ (ARM64 and x86-64)
 #   nuxk dns          add SmartDNS (beta): the panel's «DNS» can use it instead
 #                     of nuxk's own DNS; nuxk nfqws2 — add nfqws2-keenetic
 #   nuxk uninstall    remove nuxk; the router's own settings stay
@@ -77,6 +77,7 @@ P_NFQ_FEED=/opt/etc/opkg/nfqws2-keenetic.conf
 P_USQUE=/opt/etc/init.d/S51usque
 P_AWG=/opt/libexec/nuxk/warp-awg-device
 P_SCOUT=/opt/libexec/nuxk/warpscout
+SCOUT_KOS_REQUIRED="WARPSCOUT требует KeeneticOS 5.2.0 или новее"
 P_XRAY=/opt/sbin/xray
 P_XRAY_INIT=/opt/etc/init.d/S52xray-nuxk
 P_SMARTDNS=/opt/sbin/smartdns
@@ -345,9 +346,9 @@ survey() {
     esac
     XRAY_VERSION=$(xray_version "$ARCH")
     KOS="" MODEL=""
-    if have ndmc; then
-        KOS=$(nd -c 'show version' 2>/dev/null | sed -n 's/^ *release: *//p' | head -n 1)
-        MODEL=$(nd -c 'show version' 2>/dev/null | sed -n 's/^ *model: *//p' | head -n 1)
+    if have ndmc && nd_version=$(nd -c 'show version' 2>/dev/null); then
+        KOS=$(printf '%s\n' "$nd_version" | sed -n 's/^[[:space:]]*release:[[:space:]]*//p' | head -n 1)
+        MODEL=$(printf '%s\n' "$nd_version" | sed -n 's/^[[:space:]]*model:[[:space:]]*//p' | head -n 1)
     fi
     FREE_KB=$(df -k "$R/opt" 2>/dev/null | awk 'NR == 2 { print $4 }')
     MEM_KB=$(awk '/MemAvailable/ { print $2 }' /proc/meminfo 2>/dev/null)
@@ -763,15 +764,16 @@ PROBE_EVERY="120"
 
 # Routing plane: KeeneticOS's own DNS routing (object-group fqdn + dns-proxy
 # route) through RCI on 127.0.0.1:79, only ever nuxk-* objects.
-# PLANE_APPLY="0" = plan only: the panel shows what it would do.
+# Lists are applied immediately. Set PLANE_APPLY="0" for plan-only mode:
+# the panel shows what it would do without applying routing changes.
 PLANE="keenetic"
-PLANE_APPLY="0"
+PLANE_APPLY="1"
 PLANE_V6="deny"
 PLANE_IFACE_WARP="${USQUE_IFACE:-OpkgTun0}"
 PLANE_IFACE_VLESS="$vless_if"
 EOF
     )
-    ok "адрес $listen · режим плана (PLANE_APPLY=\"0\") · права 0600"
+    ok "адрес $listen · маршрутизация списков включена (PLANE_APPLY=\"1\") · права 0600"
     HAVE_CONF=1
 }
 
@@ -869,7 +871,7 @@ mode_install() {
     if [ "$XRAY_READY" = 1 ]; then row ok "VLESS (xray)" "xray $XRAY_VER"
     elif [ -n "$(xray_asset "$ARCH")" ]; then row opt "VLESS (xray)" "по желанию"
     else row skip "VLESS (xray)" "нет сборки для $ARCH"; fi
-    if [ "$HAVE_CONF" = 1 ]; then row ok "Конфиг" "$P_CONF сохраняется как есть"; else row do "Конфиг" "$P_CONF: адрес в LAN, режим плана"; want_conf=1; fi
+    if [ "$HAVE_CONF" = 1 ]; then row ok "Конфиг" "$P_CONF сохраняется как есть"; else row do "Конфиг" "$P_CONF: адрес в LAN, маршрутизация списков включена"; want_conf=1; fi
 
     if [ -n "$want_nfq" ] && ! ask "Поставить nfqws2-keenetic (обход DPI — основа nuxk)?" y; then want_nfq=""; fi
     if [ "$USQUE_READY" != 1 ] && in_release "usque-keenetic-$ARCH.ipk"; then
@@ -1026,6 +1028,13 @@ scout_platform() {
     return 1
 }
 
+scout_firmware_ok() {
+    # NDMS reports release builds such as 5.02.C.0.0-2.
+    printf '%s\n' "$KOS" | awk -F. '
+        /^[0-9]+\.[0-9]+([ .-]|$)/ { supported = ($1 + 0 > 5 || $1 + 0 == 5 && $2 + 0 >= 2) }
+        END { exit !supported }'
+}
+
 scout_default() {
     case "$(conf_get WARP_SCOUT_COMMAND)" in "" | "$P_SCOUT") return 0 ;; esac
     return 1
@@ -1045,6 +1054,10 @@ scout_alternative() {
 
 plan_scout() {
     scout_default && scout_target_ok || return 0
+    if ! scout_firmware_ok; then
+        row skip "WARPSCOUT" "$SCOUT_KOS_REQUIRED"
+        return 0
+    fi
     if ! scout_platform || ! in_release "warpscout-$ARCH"; then
         scout_ready || row skip "WARPSCOUT" "$(scout_alternative)"
         return 0
@@ -1283,6 +1296,7 @@ fi
 
 if [ "$MODE" = scout ]; then
     survey
+    scout_firmware_ok || die "$SCOUT_KOS_REQUIRED"
     case "$CORE_VER" in '' | *[!0-9A-Za-z._-]*) die "Не удалось определить версию установленного Horizon" ;; esac
     [ -z "${NUXK_VERSION:-}" ] || [ "${NUXK_VERSION#v}" = "$CORE_VER" ] ||
         die "Версия пакета WARPSCOUT должна совпадать с установленным Horizon $CORE_VER"

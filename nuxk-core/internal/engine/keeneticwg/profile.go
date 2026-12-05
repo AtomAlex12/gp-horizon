@@ -70,7 +70,11 @@ func nativeAddress(values []string) netip.Prefix {
 
 func nativeAllowed(value string) (string, bool) {
 	prefix, err := netip.ParsePrefix(value)
-	if err != nil || prefix != prefix.Masked() {
+	if err != nil {
+		// NDMS writes IPv4 allowed networks as an address and dotted mask.
+		prefix = nativeAddress(strings.Fields(value))
+	}
+	if !prefix.IsValid() || prefix != prefix.Masked() {
 		return "", false
 	}
 	return prefix.String(), true
@@ -356,70 +360,37 @@ type nativeInterfaceStatus struct {
 
 func (a *Adapter) nativeStatus(ctx context.Context) (nativeInterfaceStatus, error) {
 	var result nativeInterfaceStatus
-	out, err := a.run(ctx, "show interface "+a.id)
+	out, err := a.readInterface(ctx, a.id)
 	if err != nil {
 		return result, errNativeSnapshot
 	}
-	var id, kind, state string
-	rootIndent, wireguardIndent, fieldIndent := -1, -1, -1
-	readLocalKey := func(value string) error {
-		if result.localPublic != "" || keyBytes(value) == nil {
-			return errNativeIdentity
-		}
-		result.localPublic = value
-		return nil
+	var snapshot struct {
+		ID        string  `json:"id"`
+		Type      string  `json:"type"`
+		State     string  `json:"state"`
+		PublicKey *string `json:"public-key"`
+		Wireguard struct {
+			PublicKey *string `json:"public-key"`
+		} `json:"wireguard"`
 	}
-	for _, raw := range strings.Split(out, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		key, value, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		indent := indentation(raw)
-		if key == "id" && rootIndent == -1 {
-			rootIndent = indent
-		}
-		value = strings.TrimSpace(value)
-		if wireguardIndent >= 0 && indent > wireguardIndent {
-			if fieldIndent == -1 {
-				fieldIndent = indent
-			}
-			if key == "public-key" && indent == fieldIndent {
-				if err := readLocalKey(value); err != nil {
-					return result, err
-				}
-			}
-		} else {
-			wireguardIndent, fieldIndent = -1, -1
-		}
-		if indent != rootIndent {
-			continue
-		}
-		switch key {
-		case "id":
-			if id != "" {
-				return result, errNativeSnapshot
-			}
-			id = value
-		case "type":
-			kind = value
-		case "state":
-			state = value
-		case "wireguard":
-			wireguardIndent = indent
-		case "public-key":
-			if err := readLocalKey(value); err != nil {
-				return result, err
-			}
-		}
-	}
-	if id != a.id || kind != "Wireguard" || (state != "up" && state != "down") {
+	if json.Unmarshal(out, &snapshot) != nil || snapshot.ID != a.id || snapshot.Type != "Wireguard" ||
+		(snapshot.State != "up" && snapshot.State != "down") {
 		return result, errNativeSnapshot
 	}
-	result.running = state == "up"
+	localKey := snapshot.Wireguard.PublicKey
+	if snapshot.PublicKey != nil {
+		if localKey != nil {
+			return result, errNativeIdentity
+		}
+		localKey = snapshot.PublicKey
+	}
+	if localKey != nil {
+		if keyBytes(*localKey) == nil {
+			return result, errNativeIdentity
+		}
+		result.localPublic = *localKey
+	}
+	result.running = snapshot.State == "up"
 	return result, nil
 }
 
@@ -505,6 +476,10 @@ func (a *Adapter) StageNativeProfile(ctx context.Context, id, protocol string, c
 	if !sameNativeRegistration(target, baseline, status) {
 		return nil, nil, errNativeIdentity
 	}
+	stagedGlobal := baseline.global
+	if a.Provisionable() && stagedGlobal == "" {
+		stagedGlobal = managedGlobalPriority
+	}
 	oldID := a.profileID.Load()
 	attempted := false
 	stage = func() error {
@@ -523,7 +498,7 @@ func (a *Adapter) StageNativeProfile(ctx context.Context, id, protocol string, c
 			return errNativeIdentity
 		}
 		attempted = true
-		if err := a.applyImportedProfile(ctx, config, target, baseline.global); err != nil {
+		if err := a.applyImportedProfile(ctx, config, target, stagedGlobal); err != nil {
 			return err
 		}
 		a.profileID.Store(&id)

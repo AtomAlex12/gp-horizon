@@ -28,10 +28,9 @@ func TestRestoreNativeProfileAdoptsVerifiedInterfaceWithoutWrites(t *testing.T) 
 			if scenario == "foreign interface" {
 				description = "Private connection"
 			}
+			stubNativeStatus(a, func() string { return key })
 			a.run = func(_ context.Context, command string) (string, error) {
 				switch command {
-				case "show interface Wireguard0":
-					return "id: Wireguard0\ntype: Wireguard\nstate: down\npublic-key: " + key + "\n", nil
 				case "show running-config":
 					return strings.Join([]string{
 						"interface Wireguard0",

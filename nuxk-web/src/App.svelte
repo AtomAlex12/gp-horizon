@@ -4,6 +4,7 @@
   import Icon from './lib/Icon.svelte';
   import Dashboard from './lib/views/Dashboard.svelte';
   import Connections from './lib/views/Connections.svelte';
+  import Devices from './lib/views/Devices.svelte';
   import EngineView from './lib/views/EngineView.svelte';
   import WarpView from './lib/views/WarpView.svelte';
   import Lists from './lib/views/Lists.svelte';
@@ -11,7 +12,6 @@
   import Logs from './lib/views/Logs.svelte';
   import System from './lib/views/System.svelte';
   import Dns from './lib/views/Dns.svelte';
-  import Soon from './lib/views/Soon.svelte';
   import Login from './lib/views/Login.svelte';
   import Setup from './lib/views/Setup.svelte';
   import Plugins from './lib/views/Plugins.svelte';
@@ -59,12 +59,6 @@
     { title: 'Движки', items: ['nfqws2', 'usque', 'xray'] },
     { title: 'Управление', items: ['logs', 'plugins', 'system'] },
   ].map((g) => ({ ...g, items: g.items.filter(shown) }));
-  // screens the design has but the agent doesn't feed yet — said plainly
-  const SOON: Record<string, string> = {
-    devices: 'Устройства LAN и что у каждого не открывается — появится вместе со списком соединений.',
-
-  };
-
   // #lists etc. — a reload keeps the page
   const fromHash = () => {
     const h = location.hash.slice(1);
@@ -226,6 +220,8 @@
           <Dashboard {go} />
         {:else if tab === 'conns'}
           <Connections />
+        {:else if tab === 'devices'}
+          <Devices />
         {:else if tab === 'lists'}
           <Lists />
         {:else if tab === 'decisions'}
@@ -252,8 +248,6 @@
           <WarpView {go} />
         {:else if tab === 'nfqws2' || tab === 'xray'}
           <EngineView kind={tab} {go} />
-        {:else if SOON[tab]}
-          <Soon title={TABS[tab].label} what={SOON[tab]} />
         {/if}
       {/if}
     </main>

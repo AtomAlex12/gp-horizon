@@ -34,6 +34,32 @@ func saveScoutFixture(t *testing.T, dir string, profile warpscout.Profile, confi
 	}
 }
 
+func TestScoutFirmwareGate(t *testing.T) {
+	const root = "/api/v1/warp/scout"
+	const reason = "WARPScout требует KeeneticOS 5.2.0 или новее"
+	const loopback = "127.0.0.1:5000"
+	router := NewRouter(Deps{Scout: warpscout.New("", t.TempDir()), ScoutDisabled: reason})
+	status := do(router, http.MethodGet, root, "", loopback, "")
+	if status.Code != http.StatusOK || !strings.Contains(status.Body.String(), reason) ||
+		!strings.Contains(status.Body.String(), `"available":false`) {
+		t.Errorf("capability: %d %s", status.Code, status.Body.String())
+	}
+	for _, action := range []struct{ method, path string }{
+		{http.MethodPost, "/register"},
+		{http.MethodPost, "/preview"},
+		{http.MethodPost, "/scan"},
+		{http.MethodDelete, "/scan"},
+		{http.MethodPost, "/profiles"},
+		{http.MethodPost, "/profiles/id/apply"},
+		{http.MethodGet, "/profiles/id/keenetic.conf"},
+	} {
+		result := do(router, action.method, root+action.path, "{}", loopback, "")
+		if result.Code != http.StatusConflict || !strings.Contains(result.Body.String(), reason) {
+			t.Errorf("%s %s: %d %s", action.method, action.path, result.Code, result.Body.String())
+		}
+	}
+}
+
 func TestScoutKeeneticDownload(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "scout")
 	const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="

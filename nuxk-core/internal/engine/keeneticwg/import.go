@@ -16,8 +16,17 @@ import (
 var errNativeImportVersion = errors.New("для штатного импорта профиля WARP требуется KeeneticOS 5.2.0 или новее")
 var keeneticRelease = regexp.MustCompile(`^([0-9]+)\.([0-9]+)(?:$|[ .-])`)
 
+// CheckVersion checks that the current KeeneticOS release supports native WARP.
+func CheckVersion(ctx context.Context) error {
+	return checkVersion(ctx, command)
+}
+
 func (a *Adapter) checkImportVersion(ctx context.Context) error {
-	out, err := a.run(ctx, "show version")
+	return checkVersion(ctx, a.run)
+}
+
+func checkVersion(ctx context.Context, run func(context.Context, string) (string, error)) error {
+	out, err := run(ctx, "show version")
 	if err != nil {
 		return errNativeImportVersion
 	}
@@ -46,7 +55,13 @@ func (a *Adapter) importConfig(ctx context.Context, config []byte) error {
 	if err != nil {
 		return errNativeWrite
 	}
-	path := "/" + rand.Text() + ".conf"
+	nonce := rand.Text()
+	path := "/" + nonce + ".conf"
+	if a.Provisionable() {
+		// NDMS uses the configuration filename as the interface description.
+		// Keep the ownership marker stable and the private URL unguessable.
+		path = "/" + nonce + "/" + managedDescription + ".conf"
+	}
 	done := make(chan struct{})
 	reportDownload := sync.OnceFunc(func() { close(done) })
 	server := &http.Server{
@@ -75,7 +90,9 @@ func (a *Adapter) importConfig(ctx context.Context, config []byte) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	address := "http://" + listener.Addr().String() + path
-	if err := a.writeProfileCommand(ctx, "interface "+a.id+" wireguard import "+address); err != nil {
+	// NDMS accepts URL imports in the CLI but rejects them through RCI parse.
+	// The CLI sees only the short-lived loopback URL, never profile contents.
+	if _, err := a.run(ctx, "interface "+a.id+" wireguard import "+address); err != nil {
 		return errNativeWrite
 	}
 	select {
@@ -86,7 +103,7 @@ func (a *Adapter) importConfig(ctx context.Context, config []byte) error {
 	}
 }
 
-func (a *Adapter) applyImportedProfile(ctx context.Context, config []byte, target nativeProfile, originalGlobal string) error {
+func (a *Adapter) applyImportedProfile(ctx context.Context, config []byte, target nativeProfile, stagedGlobal string) error {
 	if err := a.importConfig(ctx, tunnelImportConfig(config)); err != nil {
 		return err
 	}
@@ -107,12 +124,12 @@ func (a *Adapter) applyImportedProfile(ctx context.Context, config []byte, targe
 				if err := a.Stop(ctx); err != nil {
 					return err
 				}
-				if actual.global == originalGlobal {
+				if actual.global == stagedGlobal {
 					return nil
 				}
-				preserved := actual
-				preserved.global = originalGlobal
-				return a.changeNativeProfile(ctx, actual, preserved)
+				desired := actual
+				desired.global = stagedGlobal
+				return a.changeNativeProfile(ctx, actual, desired)
 			}
 		}
 		select {

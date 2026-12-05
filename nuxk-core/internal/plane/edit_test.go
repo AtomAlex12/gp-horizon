@@ -58,7 +58,7 @@ func (s *pausedAutoStore) LoadJSON(_ string, v any) error {
 }
 
 func (s *pausedAutoStore) SaveJSON(_ string, v any) error {
-	d := v.(Desired)
+	d := v.(desiredState)
 	for _, l := range d.Lists {
 		if l.Source == "suggest:warp" {
 			s.once.Do(func() { close(s.entered); <-s.release })

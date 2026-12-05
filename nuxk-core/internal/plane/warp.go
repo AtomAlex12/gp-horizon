@@ -39,7 +39,7 @@ func warpNames(groups []Group, conflicts []Conflict) []string {
 	}
 	var names []string
 	for _, group := range groups {
-		if group.Mode == ModeWarp {
+		if group.Mode == ModeWarp && !group.routeDisabled {
 			for _, name := range group.Domains {
 				if !blocked[name] {
 					names = append(names, name)
@@ -103,35 +103,63 @@ func (m *Manager) ReplaceNativeWarpProfile(ctx context.Context, oldDevice, profi
 func (m *Manager) switchWarp(ctx context.Context, target, oldDevice, nativeProfileID string, replace, provision bool, transition WarpTransition) error {
 	m.edit.Lock()
 	defer m.edit.Unlock()
-	m.run.Lock()
-	defer m.run.Unlock()
 	if !m.Cfg.Apply || (m.AWG == nil && m.Cfg.WarpNativeIface == "") || m.Cfg.Ifaces[ModeWarp] == "" {
 		return errors.New("переключение WARP требует активной маршрутизации Keenetic и настроенного интерфейса")
 	}
 	if target != WarpAWG && target != WarpUSQUE {
 		return errors.New("неизвестный транспорт WARP")
 	}
-	d, err := m.Desired()
+	s, err := m.loadDesiredState()
 	if err != nil {
 		return err
 	}
-	previous := d.WarpTransport
+	previous := s.WarpTransport
 	if previous == "" {
 		previous = WarpUSQUE
 	}
 	if previous == target && !replace {
 		return nil
 	}
-	if target == WarpAWG && d.OnDown == OnDownBlock {
+	if target == WarpAWG && s.OnDown == OnDownBlock {
 		return ErrAWGBlockUnsupported
 	}
-	if previous == WarpAWG && d.WarpNativeIface != m.Cfg.WarpNativeIface {
+	if previous == WarpAWG && s.WarpNativeIface != m.Cfg.WarpNativeIface {
 		return errors.New("восстановите прежний интерфейс WARP перед переключением")
 	}
-	want := Build(d, m.Cfg.Ifaces)
 	obs, err := m.B.Observe(ctx)
 	if err != nil {
 		return err
+	}
+	oldIface := m.warpInterface(previous)
+	oldIntent := desiredWarpIntent(s.Desired, oldIface)
+	oldObserved := observeWarp(obs)
+	scoped := obs.WarpPolicy != "" || s.WarpSync != nil
+	if scoped && (oldObserved == nil || !obs.Interfaces[oldIface]) {
+		return errors.New("KeeneticOS не подтвердил текущий маршрут WARP в политике Horizon")
+	}
+	if scoped && s.drifted(oldIntent, oldObserved) {
+		fresh, err := m.B.Observe(ctx)
+		if err != nil {
+			return err
+		}
+		verified := observeWarp(fresh)
+		if !oldObserved.equal(verified) || !fresh.Interfaces[oldIface] {
+			return errors.New("маршрут WARP изменился во время чтения KeeneticOS")
+		}
+		obs, oldObserved = fresh, verified
+		s.adoptWarp(oldIntent, oldObserved)
+		if err := m.Store.SaveJSON(stateName, s); err != nil {
+			return err
+		}
+		oldIntent = s.WarpSync.Intent
+	}
+	if scoped && s.WarpSync != nil && s.WarpSync.PreserveRoute {
+		return errors.New("для переключения транспорта сначала привяжите маршрут WARP к Horizon или отключите его")
+	}
+	want := Build(s.Desired, m.Cfg.Ifaces)
+	previousWant := s.withObservedWarp(withAWG(slices.Clone(want), oldIface), oldIntent, oldObserved)
+	if previous == target {
+		want = previousWant
 	}
 	if m.Cfg.WarpNativeIface != "" {
 		if err := m.checkNativeWarpOwnership(obs); err != nil {
@@ -140,15 +168,21 @@ func (m *Manager) switchWarp(ctx context.Context, target, oldDevice, nativeProfi
 	}
 	_, conflicts := Plan(want, obs, false)
 	names := warpNames(want, conflicts)
-	block := d.OnDown == OnDownBlock
-	set := func(ctx context.Context, transport string) error {
+	block := s.OnDown == OnDownBlock
+	var latestWarp *WarpRouteStatus
+	set := func(ctx context.Context, transport string, groups []Group) error {
 		if transport == WarpAWG && m.AWG != nil {
 			if err := m.AWG.Set(ctx, names, block); err != nil {
 				return err
 			}
 		}
-		if err := m.setFirmwareWarp(ctx, transport, want); err != nil {
+		final, err := m.setFirmwareWarp(ctx, transport, groups)
+		if err != nil {
 			return err
+		}
+		latestWarp = observeWarp(final)
+		if scoped && (latestWarp == nil || latestWarp.Policy != oldObserved.Policy || !final.Interfaces[m.warpInterface(transport)]) {
+			return errors.New("KeeneticOS не подтвердил маршрут после переключения транспорта WARP")
 		}
 		if transport == WarpUSQUE && m.AWG != nil {
 			return m.AWG.Set(ctx, nil, false)
@@ -190,9 +224,18 @@ func (m *Manager) switchWarp(ctx context.Context, target, oldDevice, nativeProfi
 				}
 			}
 		}
+		if scoped {
+			if s.WarpSync == nil {
+				s.WarpSync = &warpSyncState{}
+			}
+			s.WarpSync.Pending = true
+			if err := m.Store.SaveJSON(stateName, s); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
-	return transition(prepare, func(ctx context.Context) error {
+	err = transition(prepare, func(ctx context.Context) error {
 		if provision {
 			actual, err := m.B.Observe(ctx)
 			if err != nil {
@@ -205,41 +248,70 @@ func (m *Manager) switchWarp(ctx context.Context, target, oldDevice, nativeProfi
 				return err
 			}
 		}
-		return set(ctx, target)
+		return set(ctx, target, want)
 	}, func(ctx context.Context) error {
-		return set(ctx, previous)
+		return set(ctx, previous, previousWant)
 	}, func() error {
-		if previous == target && nativeProfileID == "" {
-			m.Kick()
-			return nil
-		}
-		d.WarpTransport = target
-		d.WarpNativeIface = ""
-		if target == WarpAWG {
-			d.WarpNativeIface = m.Cfg.WarpNativeIface
+		if previous != target || nativeProfileID != "" {
+			s.WarpTransport = target
+			s.WarpNativeIface = ""
+			if target == WarpAWG {
+				s.WarpNativeIface = m.Cfg.WarpNativeIface
+			}
 		}
 		if nativeProfileID != "" {
-			d.WarpNativeProfile = &NativeWarpProfile{Interface: m.Cfg.WarpNativeIface, ID: nativeProfileID}
+			s.WarpNativeProfile = &NativeWarpProfile{Interface: m.Cfg.WarpNativeIface, ID: nativeProfileID}
 		}
-		if err := m.Store.SaveJSON(stateName, d); err != nil {
+		if scoped {
+			if latestWarp == nil {
+				return errors.New("KeeneticOS не подтвердил состояние маршрута WARP")
+			}
+			if previous != target {
+				s.WarpSync.Auto = nil
+			}
+			// A transport switch or profile import also changes the router's
+			// interface configuration, even without any WARP DNS route.
+			interfaceChanged := previous != target || nativeProfileID != ""
+			if _, saver := m.B.(warpConfigurationSaver); saver && (interfaceChanged || !oldObserved.equal(latestWarp)) {
+				s.WarpSync.SaveRequired = true
+			}
+			s.WarpSync.Pending = false
+			s.WarpSync.Intent = desiredWarpIntent(s.Desired, m.warpInterface(target))
+			s.WarpSync.Observed = *latestWarp
+		}
+		if err := m.Store.SaveJSON(stateName, s); err != nil {
 			return err
 		}
-		m.Kick()
 		return nil
 	})
-}
-
-func (m *Manager) setFirmwareWarp(ctx context.Context, transport string, want []Group) error {
-	obs, err := m.B.Observe(ctx)
 	if err != nil {
 		return err
 	}
+	if err := m.saveRouteConfiguration(ctx, &s, true, false); err != nil {
+		// The engine and routing intent are committed. The reconciler can
+		// retry a failed router save without replaying the transport switch.
+		m.mu.Lock()
+		m.st.LastError = err.Error()
+		m.mu.Unlock()
+	}
+	m.Kick()
+	return nil
+}
+
+func (m *Manager) warpInterface(transport string) string {
 	if transport == WarpAWG {
-		iface := m.Cfg.WarpNativeIface
-		if iface == "" {
-			iface = AWGDevice
-		}
-		want = withAWG(want, iface)
+		return firstNonEmpty(m.Cfg.WarpNativeIface, AWGDevice)
+	}
+	return m.Cfg.Ifaces[ModeWarp]
+}
+
+func (m *Manager) setFirmwareWarp(ctx context.Context, transport string, want []Group) (Observed, error) {
+	obs, err := m.B.Observe(ctx)
+	if err != nil {
+		return obs, err
+	}
+	if transport == WarpAWG {
+		want = withAWG(want, m.warpInterface(transport))
 	}
 	ops, _ := Plan(want, obs, false)
 	for _, op := range ops {
@@ -247,17 +319,17 @@ func (m *Manager) setFirmwareWarp(ctx context.Context, transport string, want []
 			continue
 		}
 		if err := m.applyWarpOp(ctx, op); err != nil {
-			return err
+			return obs, err
 		}
 	}
 	final, err := m.B.Observe(ctx)
 	if err != nil {
-		return err
+		return final, err
 	}
 	if transport == WarpAWG && m.Cfg.WarpNativeIface == "" {
 		for _, route := range final.Routes {
 			if route.Group == warpGroup {
-				return fmt.Errorf("старый маршрут WARP на %s остался в RCI", route.Interface)
+				return final, fmt.Errorf("старый маршрут WARP на %s остался в RCI", route.Interface)
 			}
 		}
 	}
@@ -265,11 +337,11 @@ func (m *Manager) setFirmwareWarp(ctx context.Context, transport string, want []
 		ops, _ := Plan(want, final, false)
 		for _, op := range ops {
 			if op.Group == warpGroup {
-				return errors.New("KeeneticOS не подтвердил привязку списка WARP")
+				return final, errors.New("KeeneticOS не подтвердил привязку списка WARP")
 			}
 		}
 	}
-	return nil
+	return final, nil
 }
 
 // applyWarpOp handles firmware that replaces the previous DNS route as a side
@@ -297,21 +369,19 @@ func (m *Manager) applyWarpOp(ctx context.Context, op Op) error {
 func (m *Manager) AdoptNativeWarp(ctx context.Context, verify, cleanup func(context.Context) error) error {
 	m.edit.Lock()
 	defer m.edit.Unlock()
-	m.run.Lock()
-	defer m.run.Unlock()
 	iface := m.Cfg.WarpNativeIface
 	if !m.Cfg.Apply || iface == "" || strings.EqualFold(iface, m.Cfg.Ifaces[ModeWarp]) ||
 		strings.EqualFold(iface, m.Cfg.Ifaces[ModeVless]) {
 		return errors.New("для перехода на штатный WARP нужен отдельный интерфейс WireGuard")
 	}
-	d, err := m.Desired()
+	s, err := m.loadDesiredState()
 	if err != nil {
 		return err
 	}
-	if d.WarpTransport != WarpAWG || d.WarpNativeIface != "" {
+	if s.WarpTransport != WarpAWG || s.WarpNativeIface != "" {
 		return errors.New("сохранённый транспорт WARP изменился")
 	}
-	if err := m.checkNativeWarpRoute(ctx, d); err != nil {
+	if err := m.checkNativeWarpRoute(ctx, s.Desired); err != nil {
 		return err
 	}
 	if err := verify(ctx); err != nil {
@@ -320,11 +390,11 @@ func (m *Manager) AdoptNativeWarp(ctx context.Context, verify, cleanup func(cont
 	if err := cleanup(ctx); err != nil {
 		return err
 	}
-	if err := m.checkNativeWarpRoute(ctx, d); err != nil {
+	if err := m.checkNativeWarpRoute(ctx, s.Desired); err != nil {
 		return err
 	}
-	d.WarpNativeIface = iface
-	if err := m.Store.SaveJSON(stateName, d); err != nil {
+	s.WarpNativeIface = iface
+	if err := m.Store.SaveJSON(stateName, s); err != nil {
 		return err
 	}
 	m.Kick()

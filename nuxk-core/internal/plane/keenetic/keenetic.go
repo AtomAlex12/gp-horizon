@@ -22,8 +22,8 @@ import (
 	"net/http"
 	"os/exec"
 	"sort"
-	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"nuxk.dev/horizon/core/internal/plane"
@@ -60,6 +60,22 @@ type Backend struct {
 	Run  Runner
 	// Addrs lists this box's addresses (net.InterfaceAddrs; tests replace it)
 	Addrs func() ([]net.Addr, error)
+
+	routeMu            sync.Mutex
+	horizonRoutePolicy bool
+	routePermitStore   horizonRoutePermitStore
+	routePermits       map[string]bool
+
+	dnsBindingMu        sync.Mutex
+	dnsBindingRequired  bool
+	dnsBindingLAN       bool
+	dnsBindingHome      string
+	dnsProfileEndpoint  string
+	dnsProfileClients   []string
+	dnsProfileActive    bool
+	dnsProfileSelected  bool
+	dnsBindingEndpoints map[string]bool
+	dnsScopedSelection  map[dnsRegistration]bool
 }
 
 func New(url string) *Backend {
@@ -214,11 +230,13 @@ func (b *Backend) Observe(ctx context.Context) (plane.Observed, error) {
 		obs.Groups[name] = doms
 		obs.Descr[name] = g.Description
 	}
-	var dp rciDNSProxy
-	if err := b.get(ctx, "dns-proxy", &dp); err != nil {
+	obs.Routes, obs.WarpPolicy, err = b.observeRoutes(ctx)
+	if err != nil {
 		return obs, err
 	}
-	obs.Routes = dp.Route
+	if obs.WarpPolicy != "" && groups == nil {
+		return obs, errors.New("KeeneticOS не вернул список доменных групп")
+	}
 	var ifs map[string]json.RawMessage
 	if err := b.get(ctx, "show/interface", &ifs); err == nil && len(ifs) > 0 {
 		obs.Interfaces = map[string]bool{}
@@ -271,20 +289,32 @@ func (b *Backend) Apply(ctx context.Context, op plane.Op) error {
 			return err
 		}
 		// cosmetic, and not verified on every firmware: never fails the op
-		// the old name on purpose: the groups already on routers carry it
-		_ = b.post(ctx, fqdn(op.Group, map[string]any{"description": "nuxk Horizon — managed, do not edit"}))
+		description := "nuxk Horizon — managed, do not edit"
+		switch op.Group {
+		case "nuxk-warp":
+			description = "Horizon WARP / USQUE"
+		case "nuxk-vless":
+			description = "Horizon VLESS"
+		}
+		_ = b.post(ctx, fqdn(op.Group, map[string]any{"description": description}))
 		return nil
 	case plane.OpAddDomains:
 		return b.post(ctx, fqdn(op.Group, map[string]any{"include": addrs(op.Domains, false)}))
 	case plane.OpDelDomains:
 		return b.post(ctx, fqdn(op.Group, map[string]any{"include": addrs(op.Domains, true)}))
 	case plane.OpAddRoute:
-		return b.post(ctx, route(op.Group, op.Interface, false, op.Block))
+		return b.applyRoute(ctx, plane.Route{Group: op.Group, Interface: op.Interface, Auto: !op.Block}, false)
 	case plane.OpDelRoute:
-		return b.post(ctx, route(op.Group, op.Interface, true, false))
+		return b.applyRoute(ctx, plane.Route{Group: op.Group, Interface: op.Interface}, true)
 	case plane.OpDeleteGroup:
 		return b.post(ctx, fqdn(op.Group, map[string]any{"no": true}))
 	case plane.OpEnsureV6Deny:
+		b.routeMu.Lock()
+		defer b.routeMu.Unlock()
+		if b.horizonRoutePolicy {
+			// The legacy rules act globally. The scoped policy only supports IPv4.
+			return b.ensureV6Deny(ctx, nil)
+		}
 		return b.ensureV6Deny(ctx, op.Groups)
 	}
 	return fmt.Errorf("unknown op %q", op.Kind)
@@ -371,8 +401,9 @@ func (b *Backend) NameServer(ctx context.Context, addr string, on bool) error {
 	return b.nameServer(ctx, addr, "", on)
 }
 
-// ScopedNameServer attaches the WARP forwarder for one name using the
-// firmware's per-domain DNS upstream, independently of global DNS settings.
+// ScopedNameServer attaches the WARP forwarder for one name. In host selection
+// mode the protected resolver owns DNS; retain the registration for the routing
+// lifecycle without exposing that upstream to ordinary System DNS clients.
 func (b *Backend) ScopedNameServer(ctx context.Context, addr, domain string, on bool) error {
 	if normalized := plane.Normalize([]string{domain}); len(normalized) != 1 || normalized[0] != domain {
 		return errors.New("DNS WARP: недопустимое доменное имя")
@@ -380,47 +411,83 @@ func (b *Backend) ScopedNameServer(ctx context.Context, addr, domain string, on 
 	return b.nameServer(ctx, addr, domain, on)
 }
 
-// ScopedNameServers reads the firmware's current registrations for an exact
-// local address and port so a reconcile can preserve working DNS bindings.
+// ScopedNameServers returns registrations for an exact local address and port.
+// In host selection mode these are routing lifecycle registrations, deliberately
+// absent from the firmware's System resolver.
 func (b *Backend) ScopedNameServers(ctx context.Context, addr string) ([]string, error) {
-	var response struct {
-		Servers []struct {
-			Address string `json:"address"`
-			Port    int    `json:"port"`
-			Domain  string `json:"domain"`
-		} `json:"server"`
+	b.dnsBindingMu.Lock()
+	defer b.dnsBindingMu.Unlock()
+	if b.dnsProfileSelected {
+		var names []string
+		for record := range b.dnsScopedSelection {
+			if record.endpoint == addr {
+				names = append(names, record.domain)
+			}
+		}
+		sort.Strings(names)
+		return names, nil
 	}
-	if err := b.get(ctx, "show/ip/name-server", &response); err != nil {
+	servers, err := b.dnsServers(ctx)
+	if err != nil {
 		return nil, err
 	}
 	var names []string
-	for _, server := range response.Servers {
-		if server.Domain != "" && net.JoinHostPort(server.Address, strconv.Itoa(server.Port)) == addr {
-			names = append(names, strings.ToLower(strings.TrimSuffix(server.Domain, ".")))
+	for _, server := range servers {
+		domain := strings.ToLower(strings.TrimSuffix(server.Domain, "."))
+		if domain == "" || server.endpoint() != addr {
+			continue
 		}
+		if b.dnsBindingLAN && !isDNSHome(server.Interface, b.dnsBindingHome) ||
+			!b.dnsBindingLAN && b.dnsBindingHome != "" && server.Interface != "" {
+			continue
+		}
+		names = append(names, domain)
 	}
 	return names, nil
 }
 
 func (b *Backend) nameServer(ctx context.Context, addr, domain string, on bool) error {
-	host, port, err := net.SplitHostPort(addr)
-	ip := net.ParseIP(host)
-	n, perr := strconv.Atoi(port)
-	if err != nil || ip == nil || ip.To4() == nil || perr != nil || n <= 0 || n > 65535 || !b.local(ip) {
-		return fmt.Errorf("refusing name-server %q: only nuxk's own, on this router's address", addr)
+	b.dnsBindingMu.Lock()
+	defer b.dnsBindingMu.Unlock()
+	return b.nameServerLocked(ctx, addr, domain, on)
+}
+
+func (b *Backend) nameServerLocked(ctx context.Context, addr, domain string, on bool) error {
+	if on {
+		if err := b.checkDNSRegistrationBindingLocked(); err != nil {
+			return err
+		}
 	}
-	cmd := "ip name-server " + net.JoinHostPort(ip.String(), strconv.Itoa(n))
-	if domain != "" {
-		cmd += " " + domain
+	endpoint, err := b.dnsEndpoint(addr)
+	if err != nil {
+		return err
 	}
-	if !on {
-		cmd = "no " + cmd
-	}
-	err = b.post(ctx, map[string]any{"parse": cmd})
-	if domain != "" && !on && err != nil && noSuchServer(err) {
+	if domain != "" && b.dnsProfileSelected {
+		if !b.dnsBindingEndpoints[endpoint] {
+			return errors.New("DNS Horizon: доменная запись использует неизвестный адрес DNS")
+		}
+		if b.dnsScopedSelection == nil {
+			b.dnsScopedSelection = make(map[dnsRegistration]bool)
+		}
+		record := dnsRegistration{endpoint: endpoint, domain: domain, lan: true}
+		if on {
+			b.dnsScopedSelection[record] = true
+		} else {
+			delete(b.dnsScopedSelection, record)
+		}
 		return nil
 	}
-	return err
+	if domain == "" && b.dnsBindingLAN && b.dnsProfileEndpoint != "" {
+		if endpoint != b.dnsProfileEndpoint {
+			return errors.New("DNS Horizon: адрес защищённого DNS отличается от настроек обхода")
+		}
+		return b.configureProtectedDNS(ctx, endpoint, b.dnsProfileClients, on)
+	}
+	if on && domain == "" && b.dnsBindingLAN && b.dnsBindingRequired {
+		return errors.New("DNS Horizon: клиенты обхода DNS ещё не настроены")
+	}
+	record := dnsRegistration{endpoint: endpoint, domain: domain, lan: b.dnsBindingLAN}
+	return b.changeDNSRegistration(ctx, record, on, b.dnsBindingHome != "")
 }
 
 // DNSHook adds nuxk's DNS forwarder to the DNS proxy (dns.Hook). Attach first
@@ -429,8 +496,16 @@ func (b *Backend) nameServer(ctx context.Context, addr, domain string, on bool) 
 type DNSHook struct{ B *Backend }
 
 func (h DNSHook) Attach(ctx context.Context, addr string) error {
-	_ = h.B.NameServer(ctx, addr, false)
-	return h.B.NameServer(ctx, addr, true)
+	h.B.dnsBindingMu.Lock()
+	defer h.B.dnsBindingMu.Unlock()
+	if err := h.B.checkDNSRegistrationBindingLocked(); err != nil {
+		return err
+	}
+	if h.B.dnsBindingLAN && (h.B.dnsProfileEndpoint != "" || h.B.dnsBindingRequired) {
+		return h.B.nameServerLocked(ctx, addr, "", true)
+	}
+	_ = h.B.nameServerLocked(ctx, addr, "", false)
+	return h.B.nameServerLocked(ctx, addr, "", true)
 }
 
 // Detach takes nuxk's server back. One that isn't there is as good as taken:
