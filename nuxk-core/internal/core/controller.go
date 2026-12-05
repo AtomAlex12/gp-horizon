@@ -11,9 +11,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"nuxk.dev/horizon/core/internal/engine"
+	"nuxk.dev/horizon/core/internal/engine/warp"
 	"nuxk.dev/horizon/core/internal/plane"
 	"nuxk.dev/horizon/core/internal/state"
 )
@@ -60,7 +62,8 @@ type Controller struct {
 	ProbeEvery    time.Duration // active Probe (network cost)
 	EngineTimeout time.Duration // per engine, per tick — one slow engine can't starve the others
 
-	kick chan struct{}
+	kick              chan struct{}
+	observationSerial atomic.Uint64
 
 	// strategies: one SetStrategies at a time — the engine's own lock covers
 	// applying, not "read, apply, store" as a whole (two tabs at once)
@@ -143,11 +146,23 @@ func (c *Controller) Action(ctx context.Context, k engine.Kind, action string) e
 	default:
 		return ErrBadAction
 	}
-	if _, err := c.Store.UpdateDesired(k, func(d *state.Desired) { d.Run = &run }); err != nil {
-		return err
+	var recordErr error
+	record := func() error {
+		_, recordErr = c.Store.UpdateDesired(k, func(d *state.Desired) { d.Run = &run })
+		if recordErr == nil {
+			c.resetBackoff("run:" + string(k)) // a user action overrides any pending auto-restart delay
+		}
+		return recordErr
 	}
-	c.resetBackoff("run:" + string(k)) // a user action overrides any pending auto-restart delay
-	err := do(ctx)
+	var err error
+	if runner, ok := e.(engine.RunIntentAction); ok {
+		err = runner.RunAction(ctx, action, record)
+	} else if err = record(); err == nil {
+		err = do(ctx)
+	}
+	if recordErr != nil {
+		return recordErr
+	}
 	c.setLastErr(k, err)
 	c.Kick()
 	return err
@@ -419,13 +434,46 @@ func (c *Controller) Probe(ctx context.Context, k engine.Kind) (engine.Probe, er
 	if !ok {
 		return engine.Probe{}, ErrEngineNotFound
 	}
+	order := c.observationSerial.Add(1)
 	p, err := e.Probe(ctx, c.probeSites(k, c.lastItems(k)).Targets)
 	if err != nil {
 		return p, err
 	}
+	finished := time.Now()
+	var info engine.Info
+	var infoErr error
+	var infoOrder uint64
+	if k == engine.KindUsque {
+		infoOrder = c.observationSerial.Add(1)
+		info, infoErr = e.Info(ctx)
+		if infoErr == nil && info.Running && info.UptimeSec == 0 {
+			info.UptimeSec = engine.ProcUptime(info.PID)
+		}
+	}
 	c.mu.Lock()
-	if st, ok := c.last[k]; ok {
-		st.Probe, st.ProbeAt = &p, time.Now().Unix()
+	st := c.last[k]
+	newProbe := order > st.probeOrder
+	newInfo := infoErr == nil && infoOrder > st.infoOrder
+	if newProbe || newInfo {
+		if newInfo {
+			st.Info, st.infoOrder = info, infoOrder
+		}
+		if newProbe {
+			st.Probe, st.ProbeAt, st.probeOrder = &p, finished.Unix(), order
+		}
+		if k == engine.KindUsque {
+			applyProbeHealth(&st, finished)
+			snap := c.Hub.Get()
+			for i, item := range snap.Engines {
+				if item.Kind == k {
+					snap.Engines = slices.Clone(snap.Engines)
+					snap.Engines[i] = st
+					snap.TS = finished.Unix()
+					c.Hub.set(snap)
+					break
+				}
+			}
+		}
 		c.last[k] = st
 	}
 	c.mu.Unlock()
@@ -536,25 +584,30 @@ func (c *Controller) tick(ctx context.Context, doProbe bool) {
 	}
 	c.harden(ctx, states)
 
+	planeStatus := c.planeStatus()
 	c.mu.Lock()
 	for i, k := range kinds {
 		states[i].LastError = c.lastErr[k]
-		// a probe on demand (Controller.Probe) may have landed while this
-		// tick waited on the engine: keep the newer one
-		if cur := c.last[k]; cur.ProbeAt > states[i].ProbeAt {
-			states[i].Probe, states[i].ProbeAt = cur.Probe, cur.ProbeAt
-			applyProbeHealth(&states[i], time.Now())
+		// A manual probe can publish newer Info and Probe while this tick
+		// waits on another engine. Match the newest observations before
+		// checking that they describe the same WARP transport run.
+		cur := c.last[k]
+		if cur.infoOrder > states[i].infoOrder {
+			states[i].Info, states[i].infoOrder = cur.Info, cur.infoOrder
 		}
+		if cur.probeOrder > states[i].probeOrder {
+			states[i].Probe, states[i].ProbeAt, states[i].probeOrder = cur.Probe, cur.ProbeAt, cur.probeOrder
+		}
+		applyProbeHealth(&states[i], time.Now())
 		c.last[k] = states[i]
 	}
-	c.mu.Unlock()
-
 	c.Hub.set(Snapshot{
 		Version: c.Version,
 		TS:      time.Now().Unix(),
 		Engines: states,
-		Plane:   c.planeStatus(),
+		Plane:   planeStatus,
 	})
+	c.mu.Unlock()
 }
 
 // observe reads one engine's Info (and Probe when due), carrying the last
@@ -565,7 +618,11 @@ func (c *Controller) observe(ctx context.Context, k engine.Kind, doProbe bool) E
 	st := c.last[k]
 	c.mu.Unlock()
 
+	previousGeneration, wasRunning := st.Detail[warp.GenerationKey], st.Running
 	prevErr := st.Detail["error"]
+	if k == engine.KindUsque {
+		st.infoOrder = c.observationSerial.Add(1)
+	}
 	if inf, err := e.Info(ctx); err != nil {
 		if err.Error() != prevErr { // a persistent failure is logged once, not every tick
 			slog.Warn("reconcile info", "engine", k, "err", err)
@@ -581,7 +638,13 @@ func (c *Controller) observe(ctx context.Context, k engine.Kind, doProbe bool) E
 	if st.Running && st.UptimeSec == 0 {
 		st.UptimeSec = engine.ProcUptime(st.PID) // the script couldn't tell
 	}
+	if generation, managed := st.Detail[warp.GenerationKey]; k == engine.KindUsque && managed {
+		// A new run needs its own proof of connectivity. Do not probe either
+		// transport while the manager is still switching or restarting it.
+		doProbe = st.Running && generation != "" && (doProbe || !wasRunning || generation != previousGeneration)
+	}
 	if doProbe {
+		order := c.observationSerial.Add(1)
 		if p, err := e.Probe(ctx, c.probeSites(k, st.Detail["items"]).Targets); err != nil {
 			slog.Warn("reconcile probe", "engine", k, "err", err)
 		} else {
@@ -595,9 +658,9 @@ func (c *Controller) observe(ctx context.Context, k engine.Kind, doProbe bool) E
 				"checks", len(p.Checks), "failed", failed, "reason", p.Reason)
 			st.Probe = &p
 			st.ProbeAt = time.Now().Unix()
+			st.probeOrder = order
 		}
 	}
-	applyProbeHealth(&st, time.Now())
 	if d, err := c.Store.LoadDesired(k); err == nil {
 		st.WantRun = d.Run
 	}
@@ -605,6 +668,27 @@ func (c *Controller) observe(ctx context.Context, k engine.Kind, doProbe bool) E
 }
 
 func applyProbeHealth(st *EngineState, now time.Time) {
+	if st.Kind == engine.KindUsque && st.Detail["error"] != "" && st.Probe != nil && st.Probe.Detail[warp.GenerationKey] != "" {
+		st.Probe, st.ProbeAt = nil, 0
+	}
+	if generation, managed := st.Detail[warp.GenerationKey]; st.Kind == engine.KindUsque && managed {
+		current := st.Running && st.Probe != nil && generation != "" &&
+			generation == st.Probe.Detail[warp.GenerationKey] && st.Detail["transport"] == st.Probe.Detail["transport"] &&
+			(st.UptimeSec <= 0 || st.ProbeAt >= now.Unix()-st.UptimeSec)
+		if current {
+			if st.Probe.OK {
+				st.Health = engine.HealthOK
+			} else {
+				st.Health = engine.HealthDegraded
+			}
+		} else {
+			st.Probe, st.ProbeAt = nil, 0
+			if st.Running && st.Detail["transport"] == plane.WarpAWG {
+				st.Health = engine.HealthUnknown
+			}
+		}
+		return
+	}
 	if st.Running && st.Kind == engine.KindUsque && st.Detail["transport"] == plane.WarpAWG {
 		st.Health = engine.HealthUnknown
 		if st.Probe == nil || st.Probe.Detail["transport"] != plane.WarpAWG ||
@@ -671,6 +755,9 @@ func (c *Controller) restore(ctx context.Context, k engine.Kind, st EngineState)
 func (c *Controller) converge(ctx context.Context, k engine.Kind, st *EngineState) {
 	if st.WantRun == nil || st.Detail["error"] != "" {
 		return // unmanaged, or we can't even read its state
+	}
+	if generation, managed := st.Detail[warp.GenerationKey]; k == engine.KindUsque && managed && generation == "" {
+		return // switching or restarting WARP
 	}
 	key := "run:" + string(k)
 	if *st.WantRun == st.Running {

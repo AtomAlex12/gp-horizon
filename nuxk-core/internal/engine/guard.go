@@ -90,6 +90,17 @@ func (g guardedBoth) ApplyStrategies(ctx context.Context, ss []Strategy) error {
 	return g.s.ApplyStrategies(ctx, ss)
 }
 
+type guardedRunIntent struct {
+	*guarded
+	action RunIntentAction
+}
+
+func (g guardedRunIntent) RunAction(ctx context.Context, action string, record func() error) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.action.RunAction(ctx, action, record)
+}
+
 func guard(e Engine) Engine {
 	g := &guarded{inner: e}
 	c, isC := e.(Configurable)
@@ -101,6 +112,9 @@ func guard(e Engine) Engine {
 		return guardedConfigurable{guarded: g, c: c}
 	case isS:
 		return guardedStrategist{guarded: g, s: s}
+	}
+	if action, ok := e.(RunIntentAction); ok {
+		return guardedRunIntent{guarded: g, action: action}
 	}
 	return g
 }

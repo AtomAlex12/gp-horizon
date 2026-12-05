@@ -60,6 +60,12 @@ stop() {
     fi
 }
 
+stop_if_owned() {
+    if owned || { [ -f "$pidfile" ] && ! link_exists; }; then
+        stop
+    fi
+}
+
 check() {
     for tool in amneziawg-go awg ip curl; do
         command -v "$tool" >/dev/null || die "AmneziaWG: нет утилиты $tool"
@@ -125,6 +131,8 @@ info() {
         done
         awg show "$iface" endpoints 2>/dev/null |
             awk '$2 != "(none)" { print "tunnel.endpoint " $2; exit }'
+        awg show "$iface" latest-handshakes 2>/dev/null |
+            awk '$2 ~ /^[0-9]+$/ && $2 > ts { ts = $2 } END { if (ts > 0) printf "tunnel.handshake_unix %.0f\n", ts }'
     else
         printf 'service.running 0\n'
     fi
@@ -259,6 +267,7 @@ case "${1:-}" in
     check) check ;;
     start) start ;;
     stop) stop ;;
+    stop-if-owned) stop_if_owned ;;
     info) info ;;
     probe) probe ;;
     route-check) route_check && require_addrtype ;;

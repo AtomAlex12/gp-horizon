@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os/exec"
@@ -17,7 +18,6 @@ import (
 	"time"
 
 	"nuxk.dev/horizon/core/internal/dns"
-	"nuxk.dev/horizon/core/internal/engine"
 	"nuxk.dev/horizon/core/internal/plane"
 )
 
@@ -30,10 +30,15 @@ type scopedRCI interface {
 	ScopedNameServers(context.Context, string) ([]string, error)
 }
 
+type routeDriver interface {
+	Action(context.Context, string) error
+	ActionWithInput(context.Context, string, string) (string, error)
+}
+
 type Routing struct {
 	Addr      string
 	RouterDNS string
-	Script    engine.Exec
+	Script    routeDriver
 	RCI       scopedRCI
 	Store     plane.Store
 
@@ -52,21 +57,33 @@ type journal struct {
 	Active bool     `json:"active"`
 	Addr   string   `json:"addr,omitempty"`
 	Names  []string `json:"names"`
+	Owned  []string `json:"owned,omitempty"`
+}
+
+// DedicatedAddress accepts a canonical private IPv4 address and a separate port.
+func DedicatedAddress(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	ip, ipErr := netip.ParseAddr(host)
+	number, portErr := strconv.ParseUint(port, 10, 16)
+	return err == nil && ipErr == nil && ip.Is4() && ip.IsPrivate() && portErr == nil && number != 0 && number != 53 &&
+		net.JoinHostPort(ip.String(), strconv.FormatUint(number, 10)) == addr
 }
 
 func (r *Routing) Check(ctx context.Context) error {
-	host, port, err := net.SplitHostPort(r.Addr)
-	ip, ipErr := netip.ParseAddr(host)
-	number, portErr := strconv.ParseUint(port, 10, 16)
-	if err != nil || ipErr != nil || !ip.Is4() || !ip.IsPrivate() || portErr != nil || number == 0 || number == 53 {
+	if !DedicatedAddress(r.Addr) {
 		return errors.New("DNS WARP: укажите WARP_AWG_DNS_ADDR как локальный IPv4-адрес роутера и отдельный порт")
 	}
+	host, _, _ := net.SplitHostPort(r.Addr)
+	local, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP(host)})
+	if err != nil {
+		return fmt.Errorf("DNS WARP: адрес %s должен принадлежать этому роутеру: %w", host, err)
+	}
+	_ = local.Close()
 	return r.Script.Action(ctx, "route-check")
 }
 
-// Set reconciles only the AWG group's registrations. The union of old and
-// new registrations is recorded before touching RCI so that a restart can
-// retry cleanup even after a partially applied change.
+// Set reconciles the AWG group's registrations. Names describes the intent;
+// only Owned proves that this agent added a binding to the dedicated address.
 func (r *Routing) Set(ctx context.Context, names []string, block bool) error {
 	var state journal
 	if err := r.Store.LoadJSON(registration, &state); err != nil {
@@ -76,20 +93,18 @@ func (r *Routing) Set(ctx context.Context, names []string, block bool) error {
 	if !state.Active && len(names) == 0 {
 		return nil
 	}
-	if state.Active && state.Addr != r.Addr {
+	if state.Active && !DedicatedAddress(state.Addr) {
+		return errors.New("DNS WARP: в журнале указан недопустимый адрес")
+	}
+	if len(names) != 0 && state.Active && state.Addr != r.Addr {
 		return errors.New("DNS WARP: верните прежний WARP_AWG_DNS_ADDR и переключитесь на USQUE перед сменой адреса")
 	}
-	previous := state.Names
-	// Do not fold subdomains in the journal: each registration must be
-	// removed individually even when the new list includes its parent.
-	union := slices.Clone(previous)
-	for _, name := range names {
-		if !slices.Contains(union, name) {
-			union = append(union, name)
+	if !state.Active {
+		if !DedicatedAddress(r.Addr) {
+			return errors.New("DNS WARP: укажите WARP_AWG_DNS_ADDR как локальный IPv4-адрес роутера и отдельный порт")
 		}
-	}
-	if !state.Active || !slices.Equal(previous, union) {
-		if err := r.Store.SaveJSON(registration, journal{Active: true, Addr: r.Addr, Names: union}); err != nil {
+		state = journal{Active: true, Addr: r.Addr}
+		if err := r.Store.SaveJSON(registration, state); err != nil {
 			return err
 		}
 	}
@@ -101,11 +116,12 @@ func (r *Routing) Set(ctx context.Context, names []string, block bool) error {
 			return err
 		}
 	}
-	added, err := r.reconcileDNS(ctx, names, previous)
+	previous, owned := slices.Clone(state.Names), slices.Clone(state.Owned)
+	changes, err := r.reconcileDNS(ctx, &state, names)
 	if err != nil {
 		return err
 	}
-	if len(names) > 0 && (checkDNS || added) {
+	if len(names) > 0 && (checkDNS || changes.added != 0) {
 		if err := r.verify(ctx, names[0]); err != nil {
 			r.mu.Lock()
 			r.bound = false
@@ -120,36 +136,74 @@ func (r *Routing) Set(ctx context.Context, names []string, block bool) error {
 		if err := r.disable(ctx); err != nil {
 			return err
 		}
-		return r.Store.SaveJSON(registration, journal{})
+		if err := r.Store.SaveJSON(registration, journal{}); err != nil {
+			return err
+		}
+		slog.Info("очистка прежних DNS-привязок WARP", "адрес", state.Addr, "удалено", changes.removed,
+			"сохранено без подтверждения принадлежности", changes.preserved)
+		return nil
 	}
-	if !slices.Equal(union, names) {
-		return r.Store.SaveJSON(registration, journal{Active: true, Addr: r.Addr, Names: names})
+	if !slices.Equal(previous, names) || !slices.Equal(owned, state.Owned) {
+		state.Names = names
+		return r.Store.SaveJSON(registration, state)
 	}
 	return nil
 }
 
-func (r *Routing) reconcileDNS(ctx context.Context, names, previous []string) (bool, error) {
-	observed, err := r.RCI.ScopedNameServers(ctx, r.Addr)
+type dnsChanges struct{ added, removed, preserved int }
+
+func (r *Routing) reconcileDNS(ctx context.Context, state *journal, names []string) (dnsChanges, error) {
+	var changes dnsChanges
+	observed, err := r.RCI.ScopedNameServers(ctx, state.Addr)
 	if err != nil {
-		return false, err
+		return changes, err
 	}
-	added := false
 	for _, name := range names {
-		if !slices.Contains(observed, name) {
-			if err := r.RCI.ScopedNameServer(ctx, r.Addr, name, true); err != nil {
-				return added, err
+		if slices.Contains(observed, name) {
+			continue
+		}
+		if err := r.RCI.ScopedNameServer(ctx, state.Addr, name, true); err != nil {
+			return changes, err
+		}
+		changes.added++
+		if !slices.Contains(state.Owned, name) {
+			state.Owned = append(state.Owned, name)
+			if err := r.Store.SaveJSON(registration, state); err != nil {
+				repair, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				defer cancel()
+				return changes, errors.Join(err, r.RCI.ScopedNameServer(repair, state.Addr, name, false))
 			}
-			added = true
 		}
 	}
-	for _, name := range previous {
-		if !slices.Contains(names, name) && slices.Contains(observed, name) {
-			if err := r.RCI.ScopedNameServer(ctx, r.Addr, name, false); err != nil {
-				return added, err
+	var removed []string
+	for _, name := range state.Owned {
+		if slices.Contains(names, name) || !slices.Contains(observed, name) {
+			continue
+		}
+		if err := r.RCI.ScopedNameServer(ctx, state.Addr, name, false); err != nil {
+			return changes, err
+		}
+		removed = append(removed, name)
+		changes.removed++
+	}
+	if len(removed) != 0 {
+		current, err := r.RCI.ScopedNameServers(ctx, state.Addr)
+		if err != nil {
+			return changes, err
+		}
+		for _, name := range removed {
+			if slices.Contains(current, name) {
+				return changes, errors.New("DNS WARP: KeeneticOS ещё не подтвердил удаление привязок")
 			}
 		}
 	}
-	return added, nil
+	for _, name := range state.Names {
+		if !slices.Contains(state.Owned, name) && !slices.Contains(names, name) && slices.Contains(observed, name) {
+			changes.preserved++
+		}
+	}
+	state.Owned = slices.DeleteFunc(state.Owned, func(name string) bool { return !slices.Contains(names, name) })
+	return changes, nil
 }
 
 func (r *Routing) enable(ctx context.Context, names []string, block bool) error {

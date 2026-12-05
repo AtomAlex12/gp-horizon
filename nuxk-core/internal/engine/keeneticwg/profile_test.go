@@ -1,0 +1,255 @@
+package keeneticwg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+const privateKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+const publicKey = "pOCSkrZRwni5dyxWn1+puxPZBrRqtoyd+dwrRAn4ogk="
+const peerKey = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+
+func readImportedTestProfile(t *testing.T, ctx context.Context, address string, want []byte) {
+	t.Helper()
+	u, err := url.Parse(address)
+	if err != nil || u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.Path == "/" {
+		t.Fatal("expected a private loopback import URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := (&http.Client{Transport: &http.Transport{}}).Do(req)
+	if err != nil {
+		t.Fatal("NDMS could not fetch the profile")
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil || resp.StatusCode != http.StatusOK || string(got) != string(want) {
+		t.Fatal("NDMS did not receive the original profile")
+	}
+}
+
+func TestNativeProfileStageAndRestore(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			a := New("Wireguard0", "nwg0")
+			endpoint := "198.18.5.4:51500"
+			keepalive := "11"
+			asc := ""
+			var global string
+			var pendingReadback bool
+			original := "[Interface]\nPrivateKey = " + privateKey + "\nAddress = 192.0.2.11/32\n"
+			tunnel := "Jc = 4\nJmin = 40\nJmax = 70\n[Peer]\nPublicKey = " + peerKey +
+				"\nEndpoint = 198.18.5.2:51500\nAllowedIPs = 0.0.0.0/0\n"
+			config := []byte(original + "DNS = 1.1.1.1\nTable = off\n" + tunnel)
+			a.run = func(_ context.Context, command string) (string, error) {
+				switch command {
+				case "show version":
+					return "release: 5.2.0\n", nil
+				case "show interface Wireguard0":
+					return "id: Wireguard0\ntype: Wireguard\nstate: down\npublic-key: " + publicKey + "\n", nil
+				case "show running-config":
+					if pendingReadback {
+						pendingReadback = false
+						return "interface Wireguard0\n    ip address 192.0.2.11/32\n    wireguard peer " + peerKey +
+							"\n        endpoint 198.18.5.4:51500\n        allow-ips 0.0.0.0/0\n        keepalive-interval 11\n!\n", nil
+					}
+					keep := ""
+					if keepalive != "" {
+						keep = "        keepalive-interval " + keepalive + "\n"
+					}
+					return "interface Wireguard0\n    description unrelated\n    ip address 192.0.2.11 255.255.255.255\n" + asc + global +
+						"    wireguard peer " + peerKey + "\n        endpoint " + endpoint + "\n        allow-ips 0.0.0.0/0\n" + keep + "!\n", nil
+				default:
+					t.Fatalf("unexpected read command %q", command)
+					return "", nil
+				}
+			}
+			a.writeProfileCommand = func(ctx context.Context, command string) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if address, ok := strings.CutPrefix(command, "interface Wireguard0 wireguard import "); ok {
+					readImportedTestProfile(t, ctx, address, []byte(original+tunnel))
+					endpoint, keepalive, asc = "198.18.5.2:51500", "", "    wireguard asc 4 40 70 0 0 11 22 33 44 0 0\n"
+					global = "    ip global 1000\n"
+					if fail {
+						return errors.New("simulated lost response")
+					}
+					pendingReadback = true
+					return nil
+				}
+				prefix := "interface Wireguard0 wireguard peer " + peerKey + " "
+				switch command {
+				case "interface Wireguard0 no ip global":
+					global = ""
+				case "interface Wireguard0 no wireguard asc":
+					asc = ""
+				case prefix + "endpoint 198.18.5.4:51500":
+					endpoint = "198.18.5.4:51500"
+				case prefix + "keepalive-interval 11":
+					keepalive = "11"
+				default:
+					t.Fatalf("unexpected write command %q", command)
+				}
+				return nil
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			stage, restore, err := a.StageNativeProfile(ctx, "selected", "awg", config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = stage(); (err != nil) != fail {
+				t.Fatalf("stage error %v", err)
+			}
+			if !fail && (a.ProfileID() != "selected" || global != "") {
+				t.Fatal("staged profile is missing or became a default route")
+			}
+			cancel()
+			if err = restore(); err != nil {
+				t.Fatal(err)
+			}
+			if endpoint != "198.18.5.4:51500" || keepalive != "11" || asc != "" || global != "" || a.ProfileID() != "" {
+				t.Fatal("baseline not restored")
+			}
+		})
+	}
+}
+
+func TestNativeProfileRejectsNonReversibleInputs(t *testing.T) {
+	config := "[Interface]\nPrivateKey = " + privateKey + "\nAddress = 192.0.2.11/32\n[Peer]\nPublicKey = " + peerKey + "\nEndpoint = 198.18.5.2:51500\nAllowedIPs = 0.0.0.0/0\n"
+	baseline := "interface Wireguard0\n    ip address 192.0.2.11/32\n    wireguard peer " + peerKey + "\n        endpoint 198.18.5.4:51500\n        allow-ips 0.0.0.0/0\n!\n"
+	for _, sample := range []struct{ status, config, snapshot string }{
+		{"", config, baseline},
+		{peerKey, config, baseline},
+		{publicKey, strings.Replace(config, peerKey, privateKey, 1), baseline},
+		{publicKey, config + "PresharedKey = " + privateKey + "\n", baseline},
+		{publicKey, config, strings.Replace(baseline, "!\n", "    wireguard peer "+privateKey+"\n!\n", 1)},
+	} {
+		a := New("Wireguard0", "nwg0")
+		a.run = func(_ context.Context, command string) (string, error) {
+			if command == "show version" {
+				return "release: 5.2.0\n", nil
+			}
+			if command == "show running-config" {
+				return sample.snapshot, nil
+			}
+			return "id: Wireguard0\ntype: Wireguard\nstate: down\npublic-key: " + sample.status + "\n", nil
+		}
+		a.writeProfileCommand = func(context.Context, string) error { t.Fatal("unexpected write"); return nil }
+		if _, _, err := a.StageNativeProfile(context.Background(), "id", "wg", []byte(sample.config)); err == nil || strings.Contains(err.Error(), privateKey) {
+			t.Fatalf("expected sanitized rejection, got %v", err)
+		}
+	}
+}
+
+func TestProfileRCIRequiresExplicitSuccess(t *testing.T) {
+	for _, sample := range []struct {
+		body    string
+		success bool
+	}{
+		{`{"parse":{"status":[{"status":"message","code":"0"}]}}`, true},
+		{`{"parse":{"status":[{"status":"message","code":"0"},{"status":"error","message":"secret detail"}]}}`, false},
+		{`{"parse":{}}`, false},
+		{`{"parse":{"status":[{"message":"secret detail"}]}}`, false},
+		{`{"parse":{"status":[{"status":"unknown"}]}}`, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
+				t.Error("expected a JSON POST")
+			}
+			fmt.Fprint(w, sample.body)
+		}))
+		err := postNativeProfileCommand(context.Background(), server.Client(), server.URL, "interface Wireguard0 ip mtu 1280")
+		server.Close()
+		if (err == nil) != sample.success || err != nil && err != errNativeWrite {
+			t.Fatalf("unexpected status for %s: %v", sample.body, err)
+		}
+	}
+}
+
+func TestNativeStatusDoesNotAcceptPeerPublicKey(t *testing.T) {
+	a := New("Wireguard0", "nwg0")
+	a.run = func(context.Context, string) (string, error) {
+		return "id: Wireguard0\ntype: Wireguard\nstate: down\nwireguard:\n    peer:\n        public-key: " + publicKey + "\n", nil
+	}
+	status, err := a.nativeStatus(context.Background())
+	if err != nil || status.localPublic != "" {
+		t.Fatal("nested peer key was treated as local identity")
+	}
+}
+
+func TestNativeStatusReadsLocalWireGuardPublicKey(t *testing.T) {
+	a := New("Wireguard0", "nwg0")
+	a.run = func(context.Context, string) (string, error) {
+		return "id: Wireguard0\ntype: Wireguard\nstate: down\nwireguard:\n    public-key: " + publicKey +
+			"\n    peer:\n        public-key: " + peerKey + "\n", nil
+	}
+	status, err := a.nativeStatus(t.Context())
+	if err != nil || status.localPublic != publicKey {
+		t.Fatal("native WireGuard interface key was not identified")
+	}
+}
+
+func TestNativeASCReadbackAcceptsNDMS52Variant(t *testing.T) {
+	const readback = `4 40 70 0 0 1-1 2-3 4 5 0 0 "<b 0xa1>" "" "" "" "" "" 0 0 0 0 0 0 0 0 0 0 0 0 0 0`
+	asc, ok := canonicalASC(readback)
+	if !ok || !strings.HasPrefix(asc, `4 40 70 0 0 1 2-3 4 5 0 0 "<b 0xa1>"`) {
+		t.Fatal("unexpected ASC 3.1 readback")
+	}
+}
+
+func TestNativeRestoreSkipsWritesWhenFirmwareRejectedChange(t *testing.T) {
+	a := New("Wireguard0", "nwg0")
+	a.run = func(_ context.Context, command string) (string, error) {
+		if command == "show version" {
+			return "release: 5.2.0\n", nil
+		}
+		if command == "show interface Wireguard0" {
+			return "id: Wireguard0\ntype: Wireguard\nstate: down\npublic-key: " + publicKey, nil
+		}
+		return "interface Wireguard0\n    ip address 192.0.2.11/32\n    wireguard peer " + peerKey +
+			"\n        endpoint 198.18.5.4:51500\n        allow-ips 0.0.0.0/0\n!\n", nil
+	}
+	writes := 0
+	a.writeProfileCommand = func(context.Context, string) error {
+		writes++
+		return errors.New("write was rejected")
+	}
+	config := "[Interface]\nPrivateKey = " + privateKey + "\nAddress = 192.0.2.11/32\n[Peer]\nPublicKey = " + peerKey +
+		"\nEndpoint = 198.18.5.2:51500\nAllowedIPs = 0.0.0.0/0\n"
+	stage, restore, err := a.StageNativeProfile(context.Background(), "selected", "wg", []byte(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stage(); err != errNativeWrite {
+		t.Fatalf("stage returned %v", err)
+	}
+	if err := restore(); err != nil || writes != 1 {
+		t.Fatalf("restore returned %v with %d writes", err, writes)
+	}
+}
+
+func TestNativeProfileRejectsOldFirmwareBeforeWriting(t *testing.T) {
+	a := New("Wireguard0", "nwg0")
+	a.run = func(context.Context, string) (string, error) {
+		return "release: 5.1.10\n", nil
+	}
+	a.writeProfileCommand = func(context.Context, string) error {
+		t.Fatal("profile written on unsupported firmware")
+		return nil
+	}
+	_, _, err := a.StageNativeProfile(t.Context(), "chosen", "awg", []byte(provisionProfile))
+	if err == nil || !strings.Contains(err.Error(), "5.2.0") {
+		t.Fatalf("want a firmware version error, got %v", err)
+	}
+}

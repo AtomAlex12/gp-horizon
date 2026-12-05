@@ -11,6 +11,7 @@
 #                     the old version back by itself if the new one won't start
 #   nuxk rollback     the version before the last update, back
 #   nuxk warp         add WARP (usque)       nuxk vless   add VLESS (xray)
+#   nuxk scout        add WARPSCOUT on ARM64 and x86-64
 #   nuxk dns          add SmartDNS (beta): the panel's «DNS» can use it instead
 #                     of nuxk's own DNS; nuxk nfqws2 — add nfqws2-keenetic
 #   nuxk uninstall    remove nuxk; the router's own settings stay
@@ -75,6 +76,7 @@ P_NFQ_LIST=/opt/etc/nfqws2/lists/user.list
 P_NFQ_FEED=/opt/etc/opkg/nfqws2-keenetic.conf
 P_USQUE=/opt/etc/init.d/S51usque
 P_AWG=/opt/libexec/nuxk/warp-awg-device
+P_SCOUT=/opt/libexec/nuxk/warpscout
 P_XRAY=/opt/sbin/xray
 P_XRAY_INIT=/opt/etc/init.d/S52xray-nuxk
 P_SMARTDNS=/opt/sbin/smartdns
@@ -187,7 +189,9 @@ run() {
 # --- downloads -------------------------------------------------------------------------
 
 TMP=""
+SCOUT_STAGE=""
 cleanup() {
+    [ -z "$SCOUT_STAGE" ] || rm -f "$SCOUT_STAGE"
     [ -n "$TMP" ] && rm -rf "$TMP"
     # after `nuxk update` handed over to the new release's script: its folder
     case "${NUXK_OLD_TMP:-}" in */nuxk-setup.*) rm -rf "$NUXK_OLD_TMP" ;; esac
@@ -243,7 +247,9 @@ sum_ok() { # sum_ok NAME — $TMP/NAME is the release's, or the run stops
 # install has no agent yet — its files are checked against SHA256SUMS only,
 # as they come over HTTPS from GitHub.
 SIG_NOTE=""
+SIG_VERIFIED=""
 verify_sums() {
+    SIG_VERIFIED=""
     if [ ! -x "$R$P_BIN" ]; then
         SIG_NOTE="подпись релиза проверит уже установленный агент при следующих обновлениях"
         return 0
@@ -252,7 +258,7 @@ verify_sums() {
     curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 -o "$TMP/SHA256SUMS.sig" "$BASE/SHA256SUMS.sig" 2>/dev/null || rm -f "$TMP/SHA256SUMS.sig"
     out=$("$R$P_BIN" -verify "$TMP/SHA256SUMS" 2>&1)
     case $? in
-    0) SIG_NOTE="подпись релиза ✓ ${out##* }" ;;
+    0) SIG_NOTE="подпись релиза ✓ ${out##* }"; SIG_VERIFIED=1 ;;
     2) SIG_NOTE="установленный агент старше проверки подписей — сверяю хеши; со следующего обновления подпись обязательна" ;;
     *) die "SHA256SUMS релиза не подписан ключом GP Horizon ($out) — файлы не от проекта; ставить не буду" ;;
     esac
@@ -424,6 +430,7 @@ core_files() {
     [ -x "$R$P_XRAY_INIT" ] && echo S52xray-nuxk
     [ -x "$R$P_SMARTDNS_INIT" ] && echo S53smartdns-nuxk
     in_release warp-awg-device && echo warp-awg-device
+    [ -n "$SCOUT_REPLACE" ] && echo "$SCOUT_REPLACE"
     return 0
 }
 
@@ -441,6 +448,13 @@ keep_prev() {
         cp -p "$R$P_AWG" "$R$P_PREV/warp-awg-device" || return 1
     else
         : > "$R$P_PREV/no-warp-awg-device" || return 1
+    fi
+    if [ -n "$SCOUT_REPLACE$SCOUT_ADD" ]; then
+        if scout_ready; then
+            cp -p "$R$P_SCOUT" "$R$P_PREV/warpscout" || return 1
+        else
+            : >"$R$P_PREV/no-warpscout" || return 1
+        fi
     fi
     [ -d "$R$P_WEB" ] && cp -R "$R$P_WEB" "$R$P_PREV/web"
     return 0
@@ -475,6 +489,9 @@ AGENT_ENV="-u NUXK_BASE_URL -u NUXK_VERSION -u NUXK_REPO -u NUXK_SELF_UPDATED -u
 # answers. The engines run on their own meanwhile: only the panel blinks.
 rollback() {
     [ -x "$R$P_PREV/nuxk-core" ] || return 1
+    if [ -f "$R$P_PREV/warpscout" ]; then
+        stage_scout "$R$P_PREV/warpscout" || return 1
+    fi
     "$R$P_INIT" stop >/dev/null 2>&1
     dns_detach
     cp -f "$R$P_PREV/nuxk-core" "$R$P_BIN" && chmod 755 "$R$P_BIN" || return 1
@@ -485,6 +502,11 @@ rollback() {
         cp -p "$R$P_PREV/warp-awg-device" "$R$P_AWG.new" && mv -f "$R$P_AWG.new" "$R$P_AWG" || return 1
     elif [ -f "$R$P_PREV/no-warp-awg-device" ]; then
         rm -f "$R$P_AWG" || return 1
+    fi
+    if [ -f "$R$P_PREV/warpscout" ]; then
+        publish_scout || return 1
+    elif [ -f "$R$P_PREV/no-warpscout" ] && scout_target_ok; then
+        rm -f "$R$P_SCOUT" || return 1
     fi
     [ -d "$R$P_PREV/web" ] && rm -rf "$R$P_WEB" && cp -R "$R$P_PREV/web" "$R$P_WEB"
     # shellcheck disable=SC2086
@@ -550,6 +572,10 @@ do_core() {
             chmod 755 "$R$P_AWG.new" && mv -f "$R$P_AWG.new" "$R$P_AWG" || undo "не записался $P_AWG"
     fi
     rm -rf "$R$P_WEB.new" && cp -R "$TMP/web" "$R$P_WEB.new" && rm -rf "$R$P_WEB" && mv "$R$P_WEB.new" "$R$P_WEB" || undo "веб не записался в $P_WEB"
+    if [ -n "$SCOUT_STAGE" ]; then
+        publish_scout || undo "не записался $P_SCOUT"
+        ok "WARPSCOUT установлен из поставки Horizon"
+    fi
     ok "$("$R$P_BIN" -version 2>/dev/null) · веб · адаптер nfqws2$xa · команда nuxk"
     [ -n "$CORE_VER" ] && [ "$CORE_VER" != "$VERSION" ] && note "прежняя версия $CORE_VER — в $P_PREV (вернуть: nuxk rollback)"
     CORE_VER=$VERSION
@@ -811,13 +837,14 @@ finish() {
     printf '  %s✓ GP Horizon %s на роутере%s\n' "$G$B" "$VERSION" "$N"
     printf '    %sПанель%s   http://%s\n' "$B" "$N" "${listen:-${LAN_IP:-роутер}:4141}"
     printf '    %sВход%s     root и пароль Entware (как для SSH)\n' "$B" "$N"
-    printf '    %sКоманды%s  nuxk · nuxk update · nuxk rollback · nuxk warp · nuxk vless · nuxk dns · nuxk uninstall\n' "$B" "$N"
+    printf '    %sКоманды%s  nuxk · nuxk update · nuxk rollback · nuxk warp · nuxk scout · nuxk vless · nuxk dns · nuxk uninstall\n' "$B" "$N"
     [ "$(conf_get PLANE_APPLY)" = 1 ] || note "Маршрутизация списков выключена (режим плана), пока в $P_CONF не поставить PLANE_APPLY=\"1\"."
     note "Есть Raspberry Pi? Полная версия (история, подбор стратегий): nuxk-full.sh — см. README."
     # what was skipped is said last — and to the panel, next to «done»
     [ -n "$SKIPPED" ] && warn "$SKIPPED — повторить: nuxk vless"
+    [ -n "$SCOUT_SKIPPED" ] && warn "$SCOUT_SKIPPED"
     printf '\n'
-    report done "${DONE_MSG:-GP Horizon $VERSION работает}${SKIPPED:+ · $SKIPPED}"
+    report done "${DONE_MSG:-GP Horizon $VERSION работает}${SKIPPED:+ · $SKIPPED}${SCOUT_SKIPPED:+ · $SCOUT_SKIPPED}"
 }
 
 mode_install() {
@@ -833,6 +860,7 @@ mode_install() {
     if [ -z "$CORE_VER" ]; then row do "nuxk-core $VERSION" "агент, веб, адаптер nfqws2"; want_core=1
     elif [ "$CORE_VER" != "$VERSION" ]; then row do "nuxk-core" "$CORE_VER → $VERSION"; want_core=1
     else row ok "nuxk-core" "уже $VERSION"; fi
+    plan_scout "$want_core"
     if [ "$USQUE_READY" = 1 ]; then row ok "WARP (usque)" "установлен${USQUE_IFACE:+ · $USQUE_IFACE}"
     elif in_release "usque-keenetic-$ARCH.ipk"; then row opt "WARP (usque)" "по желанию"
     else row skip "WARP (usque)" "нет сборки для $ARCH"; fi
@@ -864,6 +892,7 @@ mode_install() {
         fi
         STEPS=1
         do_start
+        add_scout
         finish
         return
     }
@@ -878,6 +907,7 @@ mode_install() {
     [ -n "$want_xray" ] && files="$files S52xray-nuxk"
     # shellcheck disable=SC2086
     prefetch $files
+    [ -z "$SCOUT_REPLACE" ] || prepare_scout "$TMP/$SCOUT_REPLACE"
 
     STEPS=1
     for w in "$want_deps" "$want_nfq" "$want_core" "$want_usque" "$want_xray" "$want_conf"; do [ -n "$w" ] && STEPS=$((STEPS + 1)); done
@@ -888,6 +918,7 @@ mode_install() {
     [ -n "$want_xray" ] && XRAY_SOFT=1 && { do_xray || :; }
     [ -n "$want_conf" ] && do_config
     do_start
+    add_scout
     finish
 }
 
@@ -910,8 +941,10 @@ mode_update() {
     [ -n "$SMARTDNS_VER" ] && [ "$SMARTDNS_VER" != "$SMARTDNS_VERSION" ] && smartdns_ok && want_s=1 && STEPS=$((STEPS + 1))
     printf '\n'
     row do "nuxk-core" "$CORE_VER → $VERSION"
+    plan_scout 1
     # shellcheck disable=SC2046
     prefetch $(core_files)
+    [ -z "$SCOUT_REPLACE" ] || prepare_scout "$TMP/$SCOUT_REPLACE"
     do_core
     if [ -n "$want_x" ]; then
         report running "Обновляю xray до $XRAY_VERSION"
@@ -923,6 +956,7 @@ mode_update() {
         do_smartdns
     fi
     do_start
+    add_scout
     finish
 }
 
@@ -985,6 +1019,102 @@ mode_add() { # add nfqws2|warp|vless|dns
     finish
 }
 
+scout_platform() {
+    case "$ARCH" in aarch64 | x86_64) return 0 ;; esac
+    return 1
+}
+
+scout_default() {
+    case "$(conf_get WARP_SCOUT_COMMAND)" in "" | "$P_SCOUT") return 0 ;; esac
+    return 1
+}
+
+scout_target_ok() {
+    [ ! -L "$R$P_SCOUT" ] && { [ ! -e "$R$P_SCOUT" ] || [ -f "$R$P_SCOUT" ]; }
+}
+
+scout_ready() {
+    scout_target_ok && [ -f "$R$P_SCOUT" ] && [ -x "$R$P_SCOUT" ]
+}
+
+scout_alternative() {
+    printf 'WARPSCOUT для %s не входит в поставку Horizon. Импортируйте готовый профиль в KeeneticOS.\n' "${ARCH:-$ARCH_RAW}"
+}
+
+plan_scout() {
+    scout_default && scout_target_ok || return 0
+    if ! scout_platform || ! in_release "warpscout-$ARCH"; then
+        scout_ready || row skip "WARPSCOUT" "$(scout_alternative)"
+        return 0
+    fi
+    if [ -n "$1" ] && [ "$SIG_VERIFIED" = 1 ]; then
+        SCOUT_REPLACE="warpscout-$ARCH"
+    elif ! scout_ready; then
+        SCOUT_ADD="warpscout-$ARCH"
+    else
+        return 0
+    fi
+    row do "WARPSCOUT" "из подписанной поставки Horizon"
+}
+
+stage_scout() {
+    scout_target_ok && mkdir -p "$(dirname "$R$P_SCOUT")" || return 1
+    [ -z "$SCOUT_STAGE" ] || rm -f "$SCOUT_STAGE" || return 1
+    SCOUT_STAGE=$(mktemp "$R$P_SCOUT.XXXXXX") || return 1
+    cp "$1" "$SCOUT_STAGE" && chmod 755 "$SCOUT_STAGE"
+}
+
+prepare_scout() {
+    stage_scout "$1" || die "WARPSCOUT: не удалось подготовить $P_SCOUT"
+    scout_version=$("$SCOUT_STAGE" version 2>/dev/null) && [ -n "$scout_version" ] ||
+        die "WARPSCOUT не запускается на $ARCH_RAW"
+}
+
+publish_scout() {
+    scout_target_ok && mv -f "$SCOUT_STAGE" "$R$P_SCOUT" || return 1
+    SCOUT_STAGE=""
+}
+
+install_scout() {
+    [ "$SIG_VERIFIED" = 1 ] || die "Для установки WARPSCOUT нужна проверенная подпись релиза Horizon"
+    in_release "$1" || die "$(scout_alternative)"
+    prefetch "$1"
+    prepare_scout "$TMP/$1"
+    [ "$("$R$P_BIN" -version 2>/dev/null | awk 'NR == 1 {print $2}')" = "$VERSION" ] ||
+        die "Версия Horizon изменилась во время установки WARPSCOUT. Запустите nuxk scout ещё раз."
+    # The staging file is on the target filesystem; installation never replaces
+    # a binary placed by another process while the download was in progress.
+    [ ! -e "$R$P_SCOUT" ] && [ ! -L "$R$P_SCOUT" ] && ln "$SCOUT_STAGE" "$R$P_SCOUT" ||
+        die "Не удалось установить WARPSCOUT. Проверьте путь $P_SCOUT."
+}
+
+add_scout() {
+    [ -n "$SCOUT_ADD" ] || return 0
+    if (
+        # A first install can verify the signature only after starting core.
+        # Keep optional failures and staging independent of the working agent.
+        NUXK_STATUS="" NUXK_OLD_TMP=""
+        parent_tmp=$TMP
+        TMP=$(mktemp -d "$parent_tmp/scout.XXXXXX") || die "Не удалось создать временный каталог WARPSCOUT"
+        trap cleanup EXIT
+        trap 'exit 1' INT TERM
+        cp "$parent_tmp/SHA256SUMS" "$TMP/SHA256SUMS" || die "Не удалось подготовить SHA256SUMS для WARPSCOUT"
+        [ "$SIG_VERIFIED" = 1 ] || verify_sums
+        install_scout "$SCOUT_ADD"
+    ); then
+        ok "WARPSCOUT установлен из поставки Horizon"
+    else
+        SCOUT_SKIPPED="WARPSCOUT не установлен. Повторить установку можно командой nuxk scout."
+    fi
+}
+
+mode_scout() {
+    confirm "Установить WARPSCOUT из Horizon $VERSION?" || die "отменено"
+    report running "Проверяю пакет WARPSCOUT"
+    install_scout "warpscout-$ARCH"
+    already "WARPSCOUT установлен"
+}
+
 # already MESSAGE — nothing to add: said here and to the panel
 already() {
     ok "$1"
@@ -1045,6 +1175,7 @@ mode_uninstall() {
         rm -rf "$R$P_SMARTDNS" "$R$P_SMARTDNS_INIT" "$R$P_SMARTDNS_DIR" "$R/tmp/smartdns-nuxk"
     fi
     rm -rf "$R$P_BIN" "$R$P_BIN.prev" "$R$P_PREV" "$R$P_INIT" "$R$P_WEB" "$R$P_LOG"* "$R/opt/var/log/nuxk-core.crash"
+    scout_target_ok && rm -f "$R$P_SCOUT"
     ok "агент, веб, SmartDNS и объекты nuxk-* убраны; конфиг и списки — /opt/etc/nuxk.removed"
     say "Keenetic мог сохранить объекты nuxk-* и DNS nuxk в свою конфигурацию — они уйдут оттуда при следующем сохранении настроек (любое изменение в веб-интерфейсе) или командой: ndmc -c \"system configuration save\""
     if [ "$XRAY_READY" = 1 ]; then
@@ -1086,17 +1217,18 @@ self_update() {
 
 MODE=""
 WITH_WARP="" WITH_VLESS="" XRAY_SOFT="" SKIPPED=""
+SCOUT_REPLACE="" SCOUT_ADD="" SCOUT_SKIPPED=""
 for a in "$@"; do
     case "$a" in
     --yes | -y) YES=1 ;;
     --with-warp) WITH_WARP=1 ;;
     --with-vless) WITH_VLESS=1 ;;
-    install | update | rollback | nfqws2 | warp | vless | dns | status | uninstall) MODE=$a ;;
+    install | update | rollback | nfqws2 | warp | scout | vless | dns | status | uninstall) MODE=$a ;;
     -h | --help)
-        sed -n '2,27p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
+        sed -n '2,28p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
         exit 0
         ;;
-    *) die "не понимаю «$a»: nuxk [install|update|rollback|nfqws2|warp|vless|dns|status|uninstall] [--yes]" ;;
+    *) die "не понимаю «$a»: nuxk [install|update|rollback|nfqws2|warp|scout|vless|dns|status|uninstall] [--yes]" ;;
     esac
 done
 # the downloaded script installs; the installed command shows the state
@@ -1129,7 +1261,19 @@ if [ "$MODE" = update ] && [ -z "${NUXK_SELF_UPDATED:-}" ]; then
     self_update
 fi
 
-[ -n "${NUXK_VERSION:-}" ] && VERSION=${NUXK_VERSION#v}
+if [ "$MODE" = scout ]; then
+    survey
+    case "$CORE_VER" in '' | *[!0-9A-Za-z._-]*) die "Не удалось определить версию установленного Horizon" ;; esac
+    [ -z "${NUXK_VERSION:-}" ] || [ "${NUXK_VERSION#v}" = "$CORE_VER" ] ||
+        die "Версия пакета WARPSCOUT должна совпадать с установленным Horizon $CORE_VER"
+    VERSION=$CORE_VER
+    scout_default || die "В nuxk.conf задан собственный путь WARP_SCOUT_COMMAND"
+    if scout_ready; then already "WARPSCOUT уже установлен"; exit 0; fi
+    scout_platform || die "$(scout_alternative)"
+    scout_target_ok || die "Проверьте путь $P_SCOUT"
+elif [ -n "${NUXK_VERSION:-}" ]; then
+    VERSION=${NUXK_VERSION#v}
+fi
 BASE=$(base_url)
 get "$BASE/SHA256SUMS" "$TMP/SHA256SUMS"
 verify_sums
@@ -1141,5 +1285,6 @@ case "$MODE" in
 install) mode_install ;;
 update) mode_update ;;
 nfqws2 | warp | vless | dns) mode_add "$MODE" ;;
+scout) mode_scout ;;
 uninstall) mode_uninstall ;;
 esac

@@ -3,12 +3,12 @@ package update
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 )
 
 // Components: the parts of nuxk the panel adds to the router — the same
-// `nuxk warp`, `nuxk vless`, `nuxk dns` as from SSH, run like an update: in
-// the background, reporting into a file, since they restart the agent on the
-// way. The files come from this very release, checked against its
+// `nuxk warp`, `nuxk scout`, `nuxk vless`, `nuxk dns` as from SSH, run in
+// the background, reporting into a file. The files come from this very release, checked against its
 // SHA256SUMS; what each does to the router is said before it's asked for.
 
 const (
@@ -26,7 +26,7 @@ type Presence struct {
 
 // Component is one of them, as the panel shows it.
 type Component struct {
-	ID         string `json:"id"` // nfqws2 | warp | vless | smartdns
+	ID         string `json:"id"` // nfqws2 | warp | scout | vless | smartdns
 	Name       string `json:"name"`
 	About      string `json:"about"`   // what it's for
 	Confirm    string `json:"confirm"` // what installing does to the router
@@ -60,6 +60,9 @@ var pieces = []piece{
 	{"warp", "warp", "WARP (usque)",
 		"Туннель Cloudflare WARP: без своего сервера, для сайтов, закрытых по адресу.",
 		"Зарегистрирует роутер в Cloudflare WARP (вы принимаете их условия), создаст интерфейс OpkgTun и сохранит конфигурацию роутера." + restarts},
+	{"scout", "scout", "WARPSCOUT",
+		"Регистрация WARP, подбор точки подключения и сохранение профиля.",
+		"Установит WARPSCOUT из подписанной поставки Horizon. Текущий транспорт продолжит работать."},
 	{"vless", "vless", "VLESS (xray)",
 		"Туннель через ваш сервер VLESS (например, 3x-ui). Сервер задаётся потом на странице «xray (VLESS)».",
 		"Скачает xray с GitHub XTLS со сверкой хеша (около 35 МБ в /opt, 30–60 МБ памяти), создаст в Keenetic интерфейс OpkgTun и сохранит конфигурацию роутера." + restarts},
@@ -135,9 +138,20 @@ func (u *Updater) installLocked(id string) error {
 	if u.busy() {
 		return ErrBusy
 	}
-	return u.spawn(script{
+	env := []string{"NUXK_TASK=" + id}
+	keepsAgent := id == "scout"
+	if keepsAgent {
+		env = append(env, "NUXK_VERSION="+u.o.Current)
+	}
+	err := u.spawn(script{
 		args: []string{p.cmd, "--yes"}, status: componentStatus, log: componentLog,
-		first: fmt.Sprintf("task %s\nmessage Запускаю установку: %s\n", id, p.name),
-		env:   []string{"NUXK_TASK=" + id},
+		first:        fmt.Sprintf("task %s\nmessage Запускаю установку: %s\n", id, p.name),
+		env:          env,
+		noHandoff:    keepsAgent,
+		scoutInstall: id == "scout",
 	})
+	if err != nil && id == "scout" {
+		slog.Warn("WARPSCOUT: не удалось запустить установку", "component", "warpscout")
+	}
+	return err
 }

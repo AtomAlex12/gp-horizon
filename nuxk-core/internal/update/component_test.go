@@ -2,18 +2,24 @@ package update
 
 import (
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"nuxk.dev/horizon/core/internal/logbuf"
 )
 
 // fakeAdd stands for `nuxk warp|vless|dns|nfqws2 --yes`: reports the way
 // nuxk-lite.sh does, the task the agent named included.
 const fakeAdd = `#!/bin/sh
 [ "$2" = "--yes" ] || exit 9
+case "$1" in scout) [ "$NUXK_VERSION" = "0.5.0" ] || exit 10 ;; esac
 echo "▸ $1"
 { echo "state done"; echo "pid $$"; echo "started $NUXK_STARTED"; echo "task $NUXK_TASK"; echo "at $(date +%s)"; echo "message $1 установлен "; } >"$NUXK_STATUS.tmp" && mv "$NUXK_STATUS.tmp" "$NUXK_STATUS"
 `
@@ -43,7 +49,7 @@ func TestComponents(t *testing.T) {
 		"smartdns": {Cannot: "SmartDNS отключён"},
 	})
 	c := u.Components()
-	if len(c.Items) != 4 || c.Run != nil {
+	if len(c.Items) != 5 || c.Run != nil {
 		t.Fatalf("%+v", c)
 	}
 	if n := item(c, "nfqws2"); !n.Installed || n.Version != "1.3.1" || n.CanInstall || n.Cannot != "" {
@@ -141,4 +147,86 @@ func TestInstallAndUpdateTakeTurns(t *testing.T) {
 	if r := u.Components().Run; r.State != "interrupted" || r.Task != "warp" {
 		t.Fatalf("interrupted: %+v", r)
 	}
+}
+
+func TestInstallScoutUsesAgentRelease(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	t.Setenv("NUXK_VERSION", "stale")
+	u := componentUpdater(t, nil)
+	u.o.Handoff = func() error { t.Error("package install does not restart the agent"); return nil }
+	if scout := item(u.Components(), "scout"); !scout.CanInstall || scout.Installed {
+		t.Fatalf("missing package: %+v", scout)
+	}
+	c, err := u.Install("scout")
+	if err != nil || c.Run == nil || c.Run.Task != "scout" {
+		t.Fatalf("start: %v, run %+v", err, c.Run)
+	}
+	waitRun(t, u)
+	if r := u.Components().Run; r.State != "done" || r.Task != "scout" || r.Message != "scout установлен" {
+		t.Fatalf("run: %+v", r)
+	}
+}
+
+func TestScoutInstallLogsProcessOutcome(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, tc := range []struct {
+		name, script, state, message, level string
+	}{
+		{"success", fakeAdd, "done", "WARPSCOUT: установка завершена", "info"},
+		{"exit failure", strings.Replace(fakeAdd, "state done", "state failed", 1) +
+			"echo fixture-token >&2\nexit 7\n", "failed", "WARPSCOUT: установка завершилась с ошибкой", "warn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := componentUpdater(t, nil)
+			if err := os.WriteFile(u.o.Command, []byte(tc.script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			logs := scoutInstallLogRing(t)
+			if _, err := u.Install("scout"); err != nil {
+				t.Fatal(err)
+			}
+			waitRun(t, u)
+			for deadline := time.Now().Add(time.Second); len(logs.Since(0, 10)) < 2 && time.Now().Before(deadline); {
+				time.Sleep(5 * time.Millisecond)
+			}
+			for range 3 {
+				if r := u.Components().Run; r.State != tc.state || r.Task != "scout" {
+					t.Fatalf("unexpected component run: %+v", r)
+				}
+			}
+			entries := logs.Since(0, 10)
+			if len(entries) != 2 || entries[0].Msg != "WARPSCOUT: установка запущена" || entries[0].Level != "info" ||
+				entries[1].Msg != tc.message || entries[1].Level != tc.level ||
+				entries[0].Attrs != "component=warpscout" || entries[1].Attrs != "component=warpscout" {
+				t.Fatalf("expected safe start and process outcome in the common log, got %+v", entries)
+			}
+		})
+	}
+}
+
+func TestScoutInstallLogsFailureToLaunch(t *testing.T) {
+	u := componentUpdater(t, nil)
+	u.o.Dir = u.o.Command // a regular file cannot hold the updater's files
+	logs := scoutInstallLogRing(t)
+	if _, err := u.Install("scout"); err == nil {
+		t.Fatal("installation unexpectedly started")
+	}
+	entries := logs.Since(0, 10)
+	if len(entries) != 1 || entries[0].Msg != "WARPSCOUT: не удалось запустить установку" ||
+		entries[0].Level != "warn" || entries[0].Attrs != "component=warpscout" {
+		t.Fatalf("expected safe launch failure in the common log, got %+v", entries)
+	}
+}
+
+func scoutInstallLogRing(t *testing.T) *logbuf.Ring {
+	t.Helper()
+	logs := logbuf.NewRing(10)
+	previous := slog.Default()
+	slog.SetDefault(slog.New(logbuf.NewHandler(io.Discard, logs, slog.LevelInfo, slog.LevelInfo)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return logs
 }

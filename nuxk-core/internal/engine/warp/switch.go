@@ -14,9 +14,17 @@ type switchHooks struct {
 	// prepare validates both backends and guards/detaches the old route. It
 	// must leave the previous binding in place if it returns an error.
 	prepare func(context.Context) error
+	stage   func() error
+	unstage func() error
 	bind    func(context.Context) error
 	restore func(context.Context) error
 	commit  func() error
+	// Keenetic settings are written in multiple steps. A failed stage can
+	// therefore require restoration even when the candidate never started.
+	restoreFailedStage bool
+	// An independent old transport can restart even if candidate profile
+	// recovery fails. Restarting the same interface requires valid settings.
+	resumeOnUnstageError bool
 }
 
 // switchTransport commits the selection only once the replacement has
@@ -31,6 +39,7 @@ func switchTransport(ctx context.Context, old, next engine.Engine, h switchHooks
 		return err
 	}
 	nextAttempted := false
+	staged := false
 	rollback := func(cause error) error {
 		// The user's request may already have timed out. Give recovery its
 		// own bounded context and report every failed recovery step.
@@ -39,7 +48,20 @@ func switchTransport(ctx context.Context, old, next engine.Engine, h switchHooks
 		var failures []error
 		if nextAttempted {
 			if err := stopAndCheck(recovery, next); err != nil {
-				return errors.Join(cause, fmt.Errorf("откат WARP остановлен: новый движок не остановился: %w", err))
+				current, inspectErr := next.Info(recovery)
+				if inspectErr != nil || current.Running {
+					return errors.Join(cause, fmt.Errorf("откат WARP остановлен: новый движок не остановился: %w", err))
+				}
+				failures = append(failures, fmt.Errorf("очистка нового WARP: %w", err))
+			}
+		}
+		if staged && h.unstage != nil {
+			if err := h.unstage(); err != nil {
+				err = fmt.Errorf("восстановление прежнего профиля WARP: %w", err)
+				if !h.resumeOnUnstageError {
+					return errors.Join(cause, err)
+				}
+				failures = append(failures, err)
 			}
 		}
 		if status.Running {
@@ -62,6 +84,13 @@ func switchTransport(ctx context.Context, old, next engine.Engine, h switchHooks
 		if err := stopAndCheck(ctx, old); err != nil {
 			return rollback(fmt.Errorf("остановка прежнего WARP: %w", err))
 		}
+	}
+	if h.stage != nil {
+		staged = h.restoreFailedStage
+		if err := h.stage(); err != nil {
+			return rollback(fmt.Errorf("подготовка профиля WARP: %w", err))
+		}
+		staged = true
 	}
 	nextAttempted = true
 	if err := next.Start(ctx); err != nil {
