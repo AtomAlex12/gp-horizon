@@ -27,10 +27,10 @@ type nativeInterface struct {
 // NewManaged discovers an already managed interface or reserves an unused ID
 // in memory. No interface is created until a saved profile is applied.
 func NewManaged(ctx context.Context, savedID string) (*Adapter, error) {
-	return newManaged(ctx, savedID, readNativeInventory)
+	return newManaged(ctx, savedID, readNativeInventory, command)
 }
 
-func newManaged(ctx context.Context, savedID string, inventory func(context.Context) (map[string]nativeInterface, error)) (*Adapter, error) {
+func newManaged(ctx context.Context, savedID string, inventory func(context.Context) (map[string]nativeInterface, error), run func(context.Context, string) (string, error)) (*Adapter, error) {
 	entries, err := inventory(ctx)
 	if err != nil || len(entries) == 0 {
 		return nil, errNativeSnapshot
@@ -69,6 +69,12 @@ func newManaged(ctx context.Context, savedID string, inventory func(context.Cont
 		}
 	}
 	a := New(id, "nwg"+strings.TrimPrefix(id, "Wireguard"))
+	a.run = run
+	if owned == "" {
+		if err := a.checkImportVersion(ctx); err != nil {
+			return nil, err
+		}
+	}
 	a.inventory = inventory
 	a.configured.Store(owned != "")
 	return a, nil

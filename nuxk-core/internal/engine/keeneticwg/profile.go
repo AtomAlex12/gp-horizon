@@ -234,6 +234,10 @@ func indentation(raw string) int {
 }
 
 func (a *Adapter) readNativeProfile(ctx context.Context) (nativeProfile, error) {
+	return a.readNativeProfileSnapshot(ctx, false)
+}
+
+func (a *Adapter) readNativeProfileSnapshot(ctx context.Context, allowIncomplete bool) (nativeProfile, error) {
 	var result nativeProfile
 	if a.Provisionable() {
 		if present, err := a.managedPresent(ctx); err != nil || !present {
@@ -279,6 +283,9 @@ func (a *Adapter) readNativeProfile(ctx context.Context) (nativeProfile, error) 
 		switch field {
 		case "ip address":
 			result.address = nativeAddress(strings.Fields(value))
+			if !result.address.IsValid() {
+				return result, errNativeSnapshot
+			}
 		case "ip global":
 			priority := strings.TrimPrefix(value, "order ")
 			if _, err := strconv.ParseUint(priority, 10, 16); err != nil && value != "auto" {
@@ -299,6 +306,9 @@ func (a *Adapter) readNativeProfile(ctx context.Context) (nativeProfile, error) 
 				return result, errNativeSnapshot
 			}
 		case "wireguard peer":
+			if keyBytes(value) == nil {
+				return result, errNativeSnapshot
+			}
 			result.peerKey = value
 			peerIndent = indent
 		case "endpoint":
@@ -319,7 +329,7 @@ func (a *Adapter) readNativeProfile(ctx context.Context) (nativeProfile, error) 
 			}
 		}
 	}
-	if !seenTarget || !result.address.IsValid() || keyBytes(result.peerKey) == nil {
+	if !seenTarget || (!allowIncomplete && (!result.address.IsValid() || result.peerKey == "")) {
 		return result, errNativeSnapshot
 	}
 	slices.Sort(result.allowed)
@@ -414,9 +424,10 @@ func (a *Adapter) nativeStatus(ctx context.Context) (nativeInterfaceStatus, erro
 }
 
 func sameNativeRegistration(profile, baseline nativeProfile, ifState nativeInterfaceStatus) bool {
-	if profile.peerKey != baseline.peerKey {
-		return false
-	}
+	return profile.peerKey == baseline.peerKey && sameNativeLocalKey(profile, baseline, ifState)
+}
+
+func sameNativeLocalKey(profile, baseline nativeProfile, ifState nativeInterfaceStatus) bool {
 	private, err := ecdh.X25519().NewPrivateKey(keyBytes(profile.privateKey))
 	if err != nil {
 		return false
@@ -524,15 +535,16 @@ func (a *Adapter) StageNativeProfile(ctx context.Context, id, protocol string, c
 		}
 		recovery, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		current, err := a.readNativeProfile(recovery)
+		current, err := a.readNativeProfileSnapshot(recovery, true)
 		if err != nil {
 			return err
 		}
+		status, err := a.nativeStatus(recovery)
+		if err != nil || (current.peerKey != "" && current.peerKey != baseline.peerKey) ||
+			!sameNativeLocalKey(target, current, status) {
+			return errNativeIdentity
+		}
 		if !nativeProfileEqual(current, baseline) {
-			status, err := a.nativeStatus(recovery)
-			if err != nil || !sameNativeRegistration(target, current, status) {
-				return errNativeSnapshot
-			}
 			if status.running {
 				if err := a.Stop(recovery); err != nil {
 					return err
@@ -573,6 +585,9 @@ func (a *Adapter) changeNativeProfile(ctx context.Context, current, target nativ
 		} else {
 			commands = append(commands, "wireguard asc "+target.asc)
 		}
+	}
+	if current.peerKey == "" {
+		commands = append(commands, "wireguard peer "+target.peerKey)
 	}
 	if current.endpoint != target.endpoint {
 		commands = append(commands, peer+"endpoint "+target.endpoint.String())

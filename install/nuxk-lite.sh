@@ -430,7 +430,6 @@ core_files() {
     [ -x "$R$P_XRAY_INIT" ] && echo S52xray-nuxk
     [ -x "$R$P_SMARTDNS_INIT" ] && echo S53smartdns-nuxk
     in_release warp-awg-device && echo warp-awg-device
-    [ -n "$SCOUT_REPLACE" ] && echo "$SCOUT_REPLACE"
     return 0
 }
 
@@ -573,8 +572,11 @@ do_core() {
     fi
     rm -rf "$R$P_WEB.new" && cp -R "$TMP/web" "$R$P_WEB.new" && rm -rf "$R$P_WEB" && mv "$R$P_WEB.new" "$R$P_WEB" || undo "веб не записался в $P_WEB"
     if [ -n "$SCOUT_STAGE" ]; then
-        publish_scout || undo "не записался $P_SCOUT"
-        ok "WARPSCOUT установлен из поставки Horizon"
+        if publish_scout; then
+            ok "WARPSCOUT установлен из поставки Horizon"
+        else
+            SCOUT_SKIPPED="WARPSCOUT не обновлён. Проверьте путь $P_SCOUT."
+        fi
     fi
     ok "$("$R$P_BIN" -version 2>/dev/null) · веб · адаптер nfqws2$xa · команда nuxk"
     [ -n "$CORE_VER" ] && [ "$CORE_VER" != "$VERSION" ] && note "прежняя версия $CORE_VER — в $P_PREV (вернуть: nuxk rollback)"
@@ -907,7 +909,7 @@ mode_install() {
     [ -n "$want_xray" ] && files="$files S52xray-nuxk"
     # shellcheck disable=SC2086
     prefetch $files
-    [ -z "$SCOUT_REPLACE" ] || prepare_scout "$TMP/$SCOUT_REPLACE"
+    stage_scout_update
 
     STEPS=1
     for w in "$want_deps" "$want_nfq" "$want_core" "$want_usque" "$want_xray" "$want_conf"; do [ -n "$w" ] && STEPS=$((STEPS + 1)); done
@@ -944,7 +946,7 @@ mode_update() {
     plan_scout 1
     # shellcheck disable=SC2046
     prefetch $(core_files)
-    [ -z "$SCOUT_REPLACE" ] || prepare_scout "$TMP/$SCOUT_REPLACE"
+    stage_scout_update
     do_core
     if [ -n "$want_x" ]; then
         report running "Обновляю xray до $XRAY_VERSION"
@@ -1066,8 +1068,26 @@ stage_scout() {
 
 prepare_scout() {
     stage_scout "$1" || die "WARPSCOUT: не удалось подготовить $P_SCOUT"
-    scout_version=$("$SCOUT_STAGE" version 2>/dev/null) && [ -n "$scout_version" ] ||
-        die "WARPSCOUT не запускается на $ARCH_RAW"
+    scout_stage_ready || die "WARPSCOUT не запускается на $ARCH_RAW"
+}
+
+scout_stage_ready() {
+    scout_version=$("$SCOUT_STAGE" version 2>/dev/null) && [ -n "$scout_version" ]
+}
+
+stage_scout_update() {
+    [ -n "$SCOUT_REPLACE" ] || return 0
+    # Keep optional download failures out of the mandatory core prefetch.
+    if scout_tmp=$(mktemp -d "$TMP/scout-update.XXXXXX") && (
+        cp "$TMP/SHA256SUMS" "$scout_tmp/SHA256SUMS" || exit 1
+        TMP=$scout_tmp NUXK_STATUS="" NUXK_OLD_TMP=""
+        fetch "$SCOUT_REPLACE"
+    ) && stage_scout "$scout_tmp/$SCOUT_REPLACE" && scout_stage_ready; then
+        return 0
+    fi
+    [ -z "$SCOUT_STAGE" ] || rm -f "$SCOUT_STAGE"
+    SCOUT_STAGE="" SCOUT_REPLACE=""
+    SCOUT_SKIPPED="WARPSCOUT не обновлён. Прежняя версия, если установлена, сохранена."
 }
 
 publish_scout() {

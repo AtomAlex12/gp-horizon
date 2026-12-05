@@ -11,6 +11,21 @@ const provisionProfile = "[Interface]\nPrivateKey = " + privateKey +
 	"\nAddress = 192.0.2.11/32\nMTU = 1280\nJc = 4\nJmin = 40\nJmax = 70\n[Peer]\nPublicKey = " + peerKey +
 	"\nEndpoint = 198.18.5.2:51500\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n"
 
+func supportedFirmware(context.Context, string) (string, error) {
+	return "release: 5.02.C.0.0-2\n", nil
+}
+
+func TestManagedDiscoveryLeavesLegacyFirmwareAvailable(t *testing.T) {
+	read := func(context.Context) (map[string]nativeInterface, error) {
+		return map[string]nativeInterface{"OpkgTun0": {Type: "OpkgTun"}}, nil
+	}
+	oldFirmware := func(context.Context, string) (string, error) { return "release: 5.1.10\n", nil }
+	a, err := newManaged(t.Context(), "", read, oldFirmware)
+	if a != nil || !errors.Is(err, errNativeImportVersion) {
+		t.Fatalf("old firmware selected a managed interface: %v, %v", a, err)
+	}
+}
+
 func TestManagedSelectsFreeAndReopensOwned(t *testing.T) {
 	inventory := map[string]nativeInterface{
 		"OpkgTun0":   {Type: "OpkgTun"},
@@ -24,7 +39,7 @@ func TestManagedSelectsFreeAndReopensOwned(t *testing.T) {
 		{want: "Wireguard1"},
 		{saved: "Wireguard0"},
 	} {
-		a, err := newManaged(context.Background(), scenario.saved, read)
+		a, err := newManaged(context.Background(), scenario.saved, read, supportedFirmware)
 		if scenario.want == "" {
 			if err == nil {
 				t.Fatal("accepted a foreign saved interface")
@@ -37,12 +52,12 @@ func TestManagedSelectsFreeAndReopensOwned(t *testing.T) {
 		}
 	}
 	inventory["Wireguard4"] = nativeInterface{Type: "Wireguard", Description: "Horizon-WARP-Managed"}
-	a, err := newManaged(context.Background(), "Wireguard4", read)
+	a, err := newManaged(context.Background(), "Wireguard4", read, supportedFirmware)
 	if err != nil || a.NativeInterface() != "Wireguard4" || !a.ProfileConfigured() {
 		t.Fatalf("failed to reopen the owned interface: %v", err)
 	}
 	inventory["Wireguard0"] = nativeInterface{Type: "Wireguard"}
-	if _, err := newManaged(context.Background(), "", read); err == nil {
+	if _, err := newManaged(context.Background(), "", read, supportedFirmware); err == nil {
 		t.Fatal("ambiguous router inventory was accepted")
 	}
 }
@@ -57,7 +72,7 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 				"Wireguard0": {Type: "Wireguard", Description: "Personal"},
 			}
 			read := func(context.Context) (map[string]nativeInterface, error) { return inventory, nil }
-			a, err := newManaged(ctx, "", read)
+			a, err := newManaged(ctx, "", read, supportedFirmware)
 			if err != nil {
 				t.Fatal(err)
 			}

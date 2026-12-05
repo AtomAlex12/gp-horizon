@@ -38,9 +38,10 @@ func readImportedTestProfile(t *testing.T, ctx context.Context, address string, 
 }
 
 func TestNativeProfileStageAndRestore(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+	for _, failure := range []string{"", "lost response", "missing address and peer"} {
+		t.Run(failure, func(t *testing.T) {
 			a := New("Wireguard0", "nwg0")
+			addressSet, peerSet := true, true
 			endpoint := "198.18.5.4:51500"
 			keepalive := "11"
 			asc := ""
@@ -66,8 +67,14 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 					if keepalive != "" {
 						keep = "        keepalive-interval " + keepalive + "\n"
 					}
-					return "interface Wireguard0\n    description unrelated\n    ip address 192.0.2.11 255.255.255.255\n" + asc + global +
-						"    wireguard peer " + peerKey + "\n        endpoint " + endpoint + "\n        allow-ips 0.0.0.0/0\n" + keep + "!\n", nil
+					out := "interface Wireguard0\n    description unrelated\n" + asc + global
+					if addressSet {
+						out += "    ip address 192.0.2.11 255.255.255.255\n"
+					}
+					if peerSet {
+						out += "    wireguard peer " + peerKey + "\n        endpoint " + endpoint + "\n        allow-ips 0.0.0.0/0\n" + keep
+					}
+					return out + "!\n", nil
 				default:
 					t.Fatalf("unexpected read command %q", command)
 					return "", nil
@@ -81,7 +88,10 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 					readImportedTestProfile(t, ctx, address, []byte(original+tunnel))
 					endpoint, keepalive, asc = "198.18.5.2:51500", "", "    wireguard asc 4 40 70 0 0 11 22 33 44 0 0\n"
 					global = "    ip global 1000\n"
-					if fail {
+					if failure == "missing address and peer" {
+						addressSet, peerSet = false, false
+					}
+					if failure != "" {
 						return errors.New("simulated lost response")
 					}
 					pendingReadback = true
@@ -89,6 +99,11 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 				}
 				prefix := "interface Wireguard0 wireguard peer " + peerKey + " "
 				switch command {
+				case "interface Wireguard0 ip address 192.0.2.11 255.255.255.255":
+					addressSet = true
+				case strings.TrimSpace(prefix):
+					peerSet = true
+				case prefix + "allow-ips 0.0.0.0/0":
 				case "interface Wireguard0 no ip global":
 					global = ""
 				case "interface Wireguard0 no wireguard asc":
@@ -108,17 +123,17 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = stage(); (err != nil) != fail {
+			if err = stage(); (err != nil) != (failure != "") {
 				t.Fatalf("stage error %v", err)
 			}
-			if !fail && (a.ProfileID() != "selected" || global != "") {
+			if failure == "" && (a.ProfileID() != "selected" || global != "") {
 				t.Fatal("staged profile is missing or became a default route")
 			}
 			cancel()
 			if err = restore(); err != nil {
 				t.Fatal(err)
 			}
-			if endpoint != "198.18.5.4:51500" || keepalive != "11" || asc != "" || global != "" || a.ProfileID() != "" {
+			if !addressSet || !peerSet || endpoint != "198.18.5.4:51500" || keepalive != "11" || asc != "" || global != "" || a.ProfileID() != "" {
 				t.Fatal("baseline not restored")
 			}
 		})

@@ -21,7 +21,7 @@ func TestRestoreNativeProfileAdoptsVerifiedInterfaceWithoutWrites(t *testing.T) 
 			read := func(context.Context) (map[string]nativeInterface, error) {
 				return map[string]nativeInterface{"Wireguard0": {Type: "Wireguard", Description: description}}, nil
 			}
-			a, err := newManaged(t.Context(), "Wireguard0", read)
+			a, err := newManaged(t.Context(), "Wireguard0", read, supportedFirmware)
 			if err != nil {
 				t.Fatal(err)
 			}

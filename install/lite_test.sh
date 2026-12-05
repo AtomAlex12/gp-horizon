@@ -62,7 +62,11 @@ EOF
     cp "$TOP/engines/nuxk-smartdns/S53smartdns-nuxk" "$REL/"
     echo "# release $v" >>"$REL/S53smartdns-nuxk"
     printf '#!/bin/sh\n# release %s\n' "$v" >"$REL/warp-awg-device"
-    [ -z "${3:-}" ] || printf '#!/bin/sh\n[ "$1" = version ] || exit 1\necho %s\n' "$3" >"$REL/warpscout-x86_64"
+    case "${3:-}" in
+        '') ;;
+        unusable) printf '#!/bin/sh\nexit 1\n' >"$REL/warpscout-x86_64" ;;
+        *) printf '#!/bin/sh\n[ "$1" = version ] || exit 1\necho %s\n' "$3" >"$REL/warpscout-x86_64" ;;
+    esac
     cp "$REL/nuxk-core-x86_64" "$REL/nuxk-core-mipsel"
     sed "s/^VERSION=\"@VERSION@\"/VERSION=\"$v\"/" "$LITE" >"$REL/nuxk-lite.sh"
     mkdir -p "$ROOT/web/assets" && echo "<!doctype html><title>nuxk $v</title>" >"$ROOT/web/index.html" && echo 1 >"$ROOT/web/assets/app.js"
@@ -405,6 +409,20 @@ TEST_OPKG_ARCH=mipselsf-k3.4 nuxk update --yes || { cat "$ROOT/out"; exit 1; }
 check "mipsel: core updates without a WARPSCOUT asset" "$(agent)/$(scout_version)" "0.3.5/absent"
 TEST_OPKG_ARCH=mipselsf-k3.4 lite scout --yes && check "mipsel: named Scout install fails" "exit 0" "exit 1"
 check "mipsel: named Scout install describes the alternative" "$(has "$ROOT/out" 'Импортируйте готовый профиль в KeeneticOS')" "1"
+
+# 18. An unavailable or incompatible optional Scout leaves core update usable.
+release 0.3.6 '' 0.16.0
+nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "scout update fixture installed" "$(agent)/$(scout_version)" "0.3.6/0.16.0"
+release 0.3.7 '' unusable
+nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "scout cannot start: core updated, old Scout kept" "$(agent)/$(scout_version)" "0.3.7/0.16.0"
+check "scout cannot start: update explains the skip" "$(has "$ROOT/out" 'WARPSCOUT не обновлён')" "1"
+release 0.3.8 '' 0.16.1
+rm -f "$REL/warpscout-x86_64"
+nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "scout download failed: core updated, old Scout kept" "$(agent)/$(scout_version)" "0.3.8/0.16.0"
+check "scout download failed: no temporary files left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
 
 [ "$fail" = 0 ] && echo "all lite installer tests passed"
 exit "$fail"
