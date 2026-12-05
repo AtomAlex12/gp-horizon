@@ -96,3 +96,35 @@ func TestSuggestAPI(t *testing.T) {
 		t.Errorf("suggest off -> %d", w.Code)
 	}
 }
+
+func TestCancelQueuedDoesNotDismissCompletedSuggestion(t *testing.T) {
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveJSON("suggest", struct {
+		Items []suggest.Item `json:"items"`
+	}{Items: []suggest.Item{{Domain: "checked.example", State: suggest.StateReady, Source: suggest.SourceUser}}}); err != nil {
+		t.Fatal(err)
+	}
+	sg := suggest.New(nil, st, nil, nil)
+	h := NewRouter(Deps{Suggest: sg})
+	const lo = "127.0.0.1:1"
+	const checked = "/api/v1/suggest/checked.example"
+
+	if w := do(h, http.MethodDelete, checked+"?queued=1", "", lo, ""); w.Code != http.StatusConflict ||
+		!strings.Contains(w.Body.String(), "not_queued") {
+		t.Fatalf("cancel completed check: %d %s", w.Code, w.Body)
+	}
+	if got := sg.Overview().Items; len(got) != 1 || got[0].State != suggest.StateReady {
+		t.Fatalf("completed suggestion was changed: %+v", got)
+	}
+
+	sg.Check([]string{"waiting.example"}, true)
+	if w := do(h, http.MethodDelete, "/api/v1/suggest/waiting.example?queued=1", "", lo, ""); w.Code != http.StatusOK {
+		t.Fatalf("cancel waiting check: %d %s", w.Code, w.Body)
+	}
+	if w := do(h, http.MethodDelete, checked, "", lo, ""); w.Code != http.StatusOK {
+		t.Fatalf("dismiss completed suggestion: %d %s", w.Code, w.Body)
+	}
+}

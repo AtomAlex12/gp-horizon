@@ -1134,6 +1134,8 @@ export interface components {
             domain: string;
             /** @enum {string} */
             state: "checking" | "ready" | "accepted" | "dismissed";
+            /** @description Домен ждёт проверки, его можно убрать из очереди */
+            queued?: boolean;
             /**
              * @description who asked: the person, the built-in scan, or discovery from the router's DNS questions
              * @enum {string}
@@ -3361,7 +3363,10 @@ export interface operations {
     };
     suggestDismiss: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Remove the check only while it is still queued */
+                queued?: "1";
+            };
             header?: never;
             path: {
                 domain: string;
@@ -3379,7 +3384,25 @@ export interface operations {
                     "application/json": components["schemas"]["Ok"];
                 };
             };
+            /** @description Invalid queued flag */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             404: components["responses"]["Error"];
+            /** @description The check is no longer queued */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
 }

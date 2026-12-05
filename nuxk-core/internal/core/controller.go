@@ -798,11 +798,11 @@ func (c *Controller) harden(ctx context.Context, states []EngineState) {
 
 	c.mu.Lock()
 	c.auto = auto
-	same := c.hardened != nil && slices.Equal(c.hardened, auto)
+	same := slices.Equal(c.hardened, auto)
 	c.mu.Unlock()
 
 	e, ok := c.Reg.Get(engine.KindNfqws2)
-	if !ok || same || (len(auto) == 0 && c.hardenedNil()) || !c.due("harden") {
+	if !ok || same || !c.due("harden") {
 		return
 	}
 	var r engine.Routing // Domains nil = leave the desync list alone
@@ -820,12 +820,6 @@ func (c *Controller) harden(ctx context.Context, states []EngineState) {
 	c.mu.Lock()
 	c.hardened = auto
 	c.mu.Unlock()
-}
-
-func (c *Controller) hardenedNil() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.hardened == nil
 }
 
 // effectiveRouting merges the auto-derived tunnel endpoints into nfqws2's

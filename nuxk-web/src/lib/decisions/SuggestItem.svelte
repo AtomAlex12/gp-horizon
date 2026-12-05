@@ -34,7 +34,9 @@
 <article class="item">
   <header class="head">
     <span class="dom mono">{s.domain}</span>
-    {#if s.state === 'checking'}
+    {#if s.state === 'checking' && s.queued}
+      <span class="chip">в очереди</span>
+    {:else if s.state === 'checking'}
       <span class="chip acc"><span class="dot ok pulse"></span>проверяется…</span>
     {:else}
       <span class="chip {v.cls}">{v.label}</span>
@@ -44,7 +46,13 @@
     {#if s.checked_at && s.state !== 'checking'}<span class="hint">проверено {ago(s.checked_at)}</span>{/if}
   </header>
 
-  {#if s.state === 'checking'}
+  {#if s.state === 'checking' && s.queued}
+    <div class="row actions">
+      <button class="ghost sm" onclick={ondismiss} disabled={pending} aria-label="Убрать {s.domain} из очереди">
+        Убрать из очереди
+      </button>
+    </div>
+  {:else if s.state === 'checking'}
     <p class="hint">
       Захожу на сайт напрямую, потом — если нужно — через туннели, по несколько попыток. Обычно это минута-две, у медленного
       сайта — до 5 минут.

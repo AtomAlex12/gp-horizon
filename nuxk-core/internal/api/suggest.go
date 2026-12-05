@@ -109,9 +109,20 @@ func (d Deps) handleSuggestDismiss(w http.ResponseWriter, r *http.Request) {
 	if d.suggestOff(w) {
 		return
 	}
-	if err := d.Suggest.Dismiss(r.PathValue("domain")); err != nil {
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
-		return
+	dismiss := d.Suggest.Dismiss
+	if flags, present := r.URL.Query()["queued"]; present {
+		if len(flags) != 1 || flags[0] != "1" {
+			writeErr(w, http.StatusBadRequest, "bad_queued", "Параметр queued должен быть равен 1")
+			return
+		}
+		dismiss = d.Suggest.CancelQueued
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	switch err := dismiss(r.PathValue("domain")); {
+	case errors.Is(err, suggest.ErrNotQueued):
+		writeErr(w, http.StatusConflict, "not_queued", err.Error())
+	case err != nil:
+		writeErr(w, http.StatusNotFound, "not_found", err.Error())
+	default:
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
 }

@@ -249,7 +249,8 @@ export const api = {
   suggestScan: () => req<SuggestQueued>('POST', v1('/suggest/scan')),
   suggestAccept: (domain: string, mode?: ListMode) =>
     req<S['Ok']>('POST', v1(`/suggest/${encodeURIComponent(domain)}/accept`), mode ? { mode } : undefined),
-  suggestDismiss: (domain: string) => req<S['Ok']>('DELETE', v1(`/suggest/${encodeURIComponent(domain)}`)),
+  suggestDismiss: (domain: string, queued = false) =>
+    req<S['Ok']>('DELETE', v1(`/suggest/${encodeURIComponent(domain)}${queued ? '?queued=1' : ''}`)),
   // what the body leaves out stays as it is; 400 bad_settings carries a message for the person
   suggestSettings: (s: Partial<SuggestSettings>) => req<SuggestSettings>('PUT', v1('/suggest/settings'), s),
 

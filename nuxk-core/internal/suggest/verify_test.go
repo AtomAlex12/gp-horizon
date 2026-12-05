@@ -2,6 +2,7 @@ package suggest
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -187,22 +188,37 @@ func TestVerifyFollowsAMove(t *testing.T) {
 	}
 }
 
-// A DNS hiccup measures nothing: the last real result stays, and the next
-// look is soon.
+// DNS resolution failures leave the last measured result intact.
 func TestVerifyDNSFailureKeepsTheResult(t *testing.T) {
-	s, p, _, c := accepted(t, "warp")
-	c.advance(verifyAfter)
-	s.verifyDue(context.Background())
-	before := item(t, s, "x.example")
-	if !before.Verified {
-		t.Fatalf("%+v", before)
-	}
-	p.dns["x.example"] = "timeout"
-	c.advance(reverifyEvery)
-	s.verifyDue(context.Background())
-	it := item(t, s, "x.example")
-	if !it.Verified || it.VerifiedAt != before.VerifiedAt || it.VerifyDue != c.t.Add(verifyWait).Unix() || !strings.Contains(it.VerifyNote, "DNS") {
-		t.Fatalf("%+v", it)
+	for _, tc := range []struct {
+		code, note string
+		retry      time.Duration
+	}{
+		{"timeout", "Проверить не удалось: DNS не ответил вовремя — попробую ещё раз через 10 минут.", verifyWait},
+		{"bogus", "Проверить не удалось: DNS вернул подменённый ответ.", reverifyEvery},
+		{"nxdomain", "Проверить не удалось: DNS не знает такого имени.", reverifyEvery},
+		{"servfail", "Не удалось получить IP-адрес домена через DNS.", reverifyEvery},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			s, p, _, c := accepted(t, "warp")
+			c.advance(verifyAfter)
+			s.verifyDue(context.Background())
+			before := item(t, s, "x.example")
+			if !before.Verified {
+				t.Fatalf("initial verification: %+v", before)
+			}
+			p.reset()
+			p.dns["x.example"] = tc.code
+			c.advance(reverifyEvery)
+			s.verifyDue(context.Background())
+			got := item(t, s, "x.example")
+			if got.VerifyNote != tc.note || got.VerifyDue != c.t.Add(tc.retry).Unix() {
+				t.Fatalf("note = %q, next check = %d, want %q and %d", got.VerifyNote, got.VerifyDue, tc.note, c.t.Add(tc.retry).Unix())
+			}
+			if !got.Verified || got.VerifiedAt != before.VerifiedAt || !slices.Equal(got.Paths, before.Paths) || len(p.walked("x.example")) != 0 {
+				t.Fatalf("DNS failure changed the measured result: %+v", got)
+			}
+		})
 	}
 }
 

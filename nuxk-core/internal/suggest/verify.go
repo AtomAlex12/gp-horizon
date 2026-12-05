@@ -98,12 +98,16 @@ func (s *Service) verify(ctx context.Context, it Item) {
 		// nothing was measured: the last real result stays as it is
 		update(func(c *Item) bool {
 			c.VerifyDue = now.Add(reverifyEvery).Unix()
-			c.VerifyNote = "Проверить не удалось: " + map[string]string{
-				"bogus": "DNS вернул подменённый ответ", "nxdomain": "DNS не знает такого имени",
-			}[why] + "."
-			if why == "timeout" {
+			switch why {
+			case "bogus":
+				c.VerifyNote = "Проверить не удалось: DNS вернул подменённый ответ."
+			case "nxdomain":
+				c.VerifyNote = "Проверить не удалось: DNS не знает такого имени."
+			case "timeout":
 				c.VerifyNote = "Проверить не удалось: DNS не ответил вовремя — попробую ещё раз через 10 минут."
 				c.VerifyDue = now.Add(verifyWait).Unix()
+			default:
+				c.VerifyNote = "Не удалось получить IP-адрес домена через DNS."
 			}
 			return true
 		})
