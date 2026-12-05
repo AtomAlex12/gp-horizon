@@ -4,6 +4,144 @@
  */
 
 export interface paths {
+    "/api/v1/warp/scout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["warpScout"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/warp/scout/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["warpScoutRegister"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/warp/scout/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["warpScoutPreview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/warp/scout/scan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["warpScoutStart"];
+        delete: operations["warpScoutStop"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/warp/scout/profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["warpScoutSave"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/warp/scout/profiles/{id}/keenetic.conf": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        /** Download a private config for manual WireGuard import in KeeneticOS */
+        get: operations["warpScoutKeeneticDownload"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/warp/scout/profiles/{id}/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Apply a saved WARPSCOUT profile
+         * @description WireGuard and AmneziaWG profiles require native WireGuard on KeeneticOS or NDMS 5.2.0 or later. The first use provisions a dedicated interface. The transition is asynchronous. Read the transport status for the final probe and rollback outcome.
+         */
+        post: operations["warpScoutApply"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/warp/tunnels/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check USQUE and the dedicated Keenetic WireGuard independently */
+        post: operations["checkWarpTunnels"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/warp/profile": {
         parameters: {
             query?: never;
@@ -553,7 +691,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** WARP, VLESS, SmartDNS, nfqws2 — which are on the router, which the panel can add */
+        /** WARP, AmneziaWG, VLESS, SmartDNS, nfqws2 — which are on the router, which the panel can add */
         get: operations["components"];
         put?: never;
         post?: never;
@@ -574,7 +712,7 @@ export interface paths {
         put?: never;
         /**
          * Add a component to the router — its own `nuxk <component> --yes`, in the background
-         * @description The same as from SSH (`nuxk nfqws2|warp|vless|dns`): the files of this release, checked against its SHA256SUMS; WARP and VLESS create a Keenetic interface and save the router's configuration (each component's `confirm` says what it does). The agent restarts on the way: the panel follows the run in GET /components. One run at a time, updates included.
+         * @description The same as from SSH (`nuxk nfqws2|warp|awg|vless|dns`): the files of this release, checked against its SHA256SUMS; WARP and VLESS create a Keenetic interface and save the router's configuration (each component's `confirm` says what it does). AmneziaWG leaves the agent and the selected transport running. The panel follows the run in GET /components. One run at a time, updates included.
          */
         post: operations["installComponent"];
         delete?: never;
@@ -836,16 +974,129 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        WarpScoutOptions: {
+            /** @enum {string} */
+            protocol?: "awg" | "wg" | "masque" | "masque-h2";
+            ipv6?: boolean;
+            tun_ping?: boolean;
+            speed?: boolean;
+            full?: boolean;
+            gen_junk?: boolean;
+            node?: string;
+            country?: string;
+            exclude_node?: string;
+            exclude_country?: string;
+            target?: string;
+            sweep_ports?: string;
+            ping_target?: string;
+            i1?: string;
+            gen_i1?: string;
+            i1_sni?: string;
+            masque_sni?: string;
+            sample?: number;
+            port?: number;
+            tun_ping_count?: number;
+            timeout?: number;
+            tunnel_jobs?: number;
+            masque_attempts?: number;
+            jc?: number;
+            jmin?: number;
+            jmax?: number;
+        };
+        WarpScoutResult: {
+            endpoint: string;
+            ok: boolean;
+            endpoint_ping_ms?: number;
+            tunnel_ping_ms?: number;
+            loss_percent?: number;
+            speed_mbps?: number;
+            seen_as?: string;
+            node?: string;
+            node_location?: string;
+        };
+        WarpScoutProfile: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            protocol: "awg" | "wg" | "masque" | "masque-h2";
+            endpoint: string;
+            /** Format: date-time */
+            created_at: string;
+            sni?: string;
+            port?: number;
+            mode?: string;
+        };
+        WarpScoutSelection: {
+            run_id: string;
+            endpoint: string;
+            name: string;
+        };
+        WarpScoutJob: {
+            id: string;
+            /** @enum {string} */
+            kind: "scan" | "register";
+            /** @enum {string} */
+            state: "running" | "done" | "stopped" | "error";
+            args?: string[];
+            options?: components["schemas"]["WarpScoutOptions"];
+            results: components["schemas"]["WarpScoutResult"][];
+            error?: string;
+            /** @description Recent public progress events for a scan, in ascending sequence order. */
+            progress?: {
+                /** @description Sequence number within this scan */
+                seq: number;
+                /**
+                 * Format: int64
+                 * @description Unix time in seconds
+                 */
+                at: number;
+                message: string;
+            }[];
+        };
+        WarpScoutStatus: {
+            available: boolean;
+            registered: boolean;
+            profiles: components["schemas"]["WarpScoutProfile"][];
+            job: components["schemas"]["WarpScoutJob"] | null;
+        };
+        WarpTunnelObservation: {
+            /** @enum {string} */
+            state: "not_configured" | "unavailable" | "down" | "probe_failed" | "working";
+            interface?: string;
+            egress_ip?: string;
+        };
+        WarpTunnelCheck: {
+            /** @enum {string} */
+            selected: "usque" | "amneziawg";
+            usque: components["schemas"]["WarpTunnelObservation"];
+            keenetic: components["schemas"]["WarpTunnelObservation"];
+        };
         WarpTransportStatus: {
             /** @enum {string} */
             transport: "usque" | "amneziawg";
             available: boolean;
             pending: boolean;
             error?: string;
+            /** @description Причина недоступности переключения WARP из-за конфигурации узла */
+            unavailable_reason?: string;
+            /** @description Доступен приватный или ручной комплект AmneziaWG либо штатный интерфейс WireGuard KeeneticOS */
             awg_installed?: boolean;
             profile_configured?: boolean;
             /** @description ID штатного WireGuard в KeeneticOS */
             native_interface?: string;
+            /** @description Saved WARPSCOUT profile loaded into AmneziaWG */
+            profile_id?: string;
+            /** @description Saved WARPSCOUT profile loaded into USQUE */
+            usque_profile_id?: string;
+            /** @description The installed USQUE helper supports saved MASQUE profiles */
+            masque_available?: boolean;
+            /** @description Last observations of previously active profiles in this agent process */
+            profile_checks?: {
+                [key: string]: {
+                    at: number;
+                    ok: boolean;
+                };
+            };
         };
         SuggestPath: {
             /**
@@ -883,6 +1134,8 @@ export interface components {
             domain: string;
             /** @enum {string} */
             state: "checking" | "ready" | "accepted" | "dismissed";
+            /** @description Домен ждёт проверки, его можно убрать из очереди */
+            queued?: boolean;
             /**
              * @description who asked: the person, the built-in scan, or discovery from the router's DNS questions
              * @enum {string}
@@ -1233,6 +1486,10 @@ export interface components {
             /** @enum {string} */
             readonly warp_transport?: "usque" | "amneziawg";
             readonly warp_native_iface?: string;
+            readonly warp_native_profile?: {
+                interface: string;
+                id: string;
+            };
             /** @description nuxk owns nfqws2's hostlist (set by the first DPI list) */
             manage_desync?: boolean;
         };
@@ -1320,7 +1577,7 @@ export interface components {
         };
         Component: {
             /** @enum {string} */
-            id: "nfqws2" | "warp" | "vless" | "smartdns";
+            id: "nfqws2" | "warp" | "awg" | "scout" | "vless" | "smartdns";
             name: string;
             /** @description what it's for */
             about: string;
@@ -1534,6 +1791,255 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    warpScout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description WARPSCOUT state and saved profiles */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarpScoutStatus"];
+                };
+            };
+        };
+    };
+    warpScoutRegister: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registration started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarpScoutStatus"];
+                };
+            };
+        };
+    };
+    warpScoutPreview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WarpScoutOptions"];
+            };
+        };
+        responses: {
+            /** @description Arguments controlled by the form */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        args: string[];
+                    };
+                };
+            };
+        };
+    };
+    warpScoutStart: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WarpScoutOptions"];
+            };
+        };
+        responses: {
+            /** @description Scan started */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarpScoutStatus"];
+                };
+            };
+        };
+    };
+    warpScoutStop: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancellation requested */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarpScoutStatus"];
+                };
+            };
+        };
+    };
+    warpScoutSave: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WarpScoutSelection"];
+            };
+        };
+        responses: {
+            /** @description Selected result saved */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarpScoutProfile"];
+                };
+            };
+        };
+    };
+    warpScoutKeeneticDownload: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Exact saved profile bytes, including its private key */
+            200: {
+                headers: {
+                    "Content-Disposition"?: string;
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/octet-stream": string;
+                };
+            };
+            /** @description Profile protocol incompatible with WireGuard */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Profile not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description WARPSCOUT unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    warpScoutApply: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Profile transition queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarpTransportStatus"];
+                };
+            };
+            /** @description WARP or profile transition unavailable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    checkWarpTunnels: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Observed interface states and probe results */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WarpTunnelCheck"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Another WARP operation is running */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     setWarpProfile: {
         parameters: {
             query?: never;
@@ -2493,7 +2999,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                id: "nfqws2" | "warp" | "vless" | "smartdns";
+                id: "nfqws2" | "warp" | "awg" | "scout" | "vless" | "smartdns";
             };
             cookie?: never;
         };
@@ -2857,7 +3363,10 @@ export interface operations {
     };
     suggestDismiss: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Remove the check only while it is still queued */
+                queued?: "1";
+            };
             header?: never;
             path: {
                 domain: string;
@@ -2875,7 +3384,25 @@ export interface operations {
                     "application/json": components["schemas"]["Ok"];
                 };
             };
+            /** @description Invalid queued flag */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             404: components["responses"]["Error"];
+            /** @description The check is no longer queued */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
 }

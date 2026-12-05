@@ -25,7 +25,18 @@ func TestInfoAndProbeUseDifferentInterfaceNames(t *testing.T) {
 		t.Fatalf("info=%+v %v", info, err)
 	}
 	p, err := a.Probe(context.Background(), nil)
-	if err != nil || !p.OK || !strings.EqualFold(p.EgressIP, "192.0.2.1") {
+	if err != nil || !p.OK || !strings.EqualFold(p.EgressIP, "192.0.2.1") || p.Detail["transport"] != "amneziawg" {
+		t.Fatalf("probe=%+v %v", p, err)
+	}
+}
+
+func TestProbeRejectsWarpTraceWithoutAnEgressAddress(t *testing.T) {
+	a := New("Wireguard0", "nwg0")
+	a.trace = func(context.Context, string) (string, error) {
+		return "warp=on\nip=unknown\n", nil
+	}
+	p, err := a.Probe(context.Background(), nil)
+	if err != nil || p.OK || p.EgressIP != "" || p.Detail["transport"] != "amneziawg" {
 		t.Fatalf("probe=%+v %v", p, err)
 	}
 }

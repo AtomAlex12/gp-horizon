@@ -136,11 +136,18 @@ function headers(json: boolean): Record<string, string> {
   };
 }
 
-export async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
+function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const merged = new Headers(headers(false));
+  new Headers(init.headers).forEach((value, key) => merged.set(key, value));
+  return fetch(`${BASE}${path}`, { ...init, headers: merged });
+}
+
+export async function req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     method,
     headers: headers(body !== undefined),
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const text = await res.text();
   let json: unknown = null;
@@ -159,6 +166,11 @@ export async function req<T>(method: string, path: string, body?: unknown): Prom
 const v1 = (p: string) => `/api/v1${p}`;
 
 export type WarpTransportStatus = S['WarpTransportStatus'];
+export type WarpScoutOptions = S['WarpScoutOptions'];
+export type WarpScoutProfile = S['WarpScoutProfile'];
+export type WarpScoutResult = S['WarpScoutResult'];
+export type WarpScoutStatus = S['WarpScoutStatus'];
+export type WarpTunnelCheck = S['WarpTunnelCheck'];
 
 export const api = {
   nfqwsFiles: (section: 'config' | 'lists' | 'scripts') =>
@@ -174,6 +186,29 @@ export const api = {
   logsDebug: () => req<LogDebug>('GET', v1('/logs/debug')),
   setLogsDebug: (on: boolean, minutes = 30) => req<LogDebug>('PUT', v1('/logs/debug'), { on, minutes }),
   warpTransport: () => req<WarpTransportStatus>('GET', v1('/warp/transport')),
+  checkWarpTunnels: () => req<WarpTunnelCheck>('POST', v1('/warp/tunnels/check')),
+  warpScout: (signal?: AbortSignal) => req<WarpScoutStatus>('GET', v1('/warp/scout'), undefined, signal),
+  warpScoutRegister: () => req<WarpScoutStatus>('POST', v1('/warp/scout/register')),
+  warpScoutPreview: (options: WarpScoutOptions) =>
+    req<{ args: string[] }>('POST', v1('/warp/scout/preview'), options),
+  warpScoutStart: (options: WarpScoutOptions) =>
+    req<WarpScoutStatus>('POST', v1('/warp/scout/scan'), options),
+  warpScoutStop: () => req<WarpScoutStatus>('DELETE', v1('/warp/scout/scan')),
+  warpScoutSave: (run_id: string, endpoint: string, name: string) =>
+    req<WarpScoutProfile>('POST', v1('/warp/scout/profiles'), { run_id, endpoint, name }),
+  warpScoutKeeneticConfig: async (id: string): Promise<Blob> => {
+    const response = await apiFetch(v1('/warp/scout/profiles/' + encodeURIComponent(id) + '/keenetic.conf'), { cache: 'no-store' });
+    if (!response.ok) {
+      const data: S['Error'] | null = await response.json().catch(() => null);
+      throw new HttpError(response.status, data?.error?.code ?? 'error', data?.error?.message ?? 'Не удалось получить конфигурацию.');
+    }
+    if (response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() !== 'application/octet-stream') {
+      throw new HttpError(response.status, 'invalid_response', 'Сервер не вернул конфигурацию.');
+    }
+    return response.blob();
+  },
+  warpScoutApply: (id: string) =>
+    req<WarpTransportStatus>('POST', v1('/warp/scout/profiles/' + encodeURIComponent(id) + '/apply')),
   setWarpProfile: (config: string) => req<S['Ok']>('PUT', v1('/warp/profile'), { config }),
   setWarpTransport: (transport: WarpTransportStatus['transport']) =>
     req<WarpTransportStatus>('PUT', v1('/warp/transport'), { transport }),
@@ -214,7 +249,8 @@ export const api = {
   suggestScan: () => req<SuggestQueued>('POST', v1('/suggest/scan')),
   suggestAccept: (domain: string, mode?: ListMode) =>
     req<S['Ok']>('POST', v1(`/suggest/${encodeURIComponent(domain)}/accept`), mode ? { mode } : undefined),
-  suggestDismiss: (domain: string) => req<S['Ok']>('DELETE', v1(`/suggest/${encodeURIComponent(domain)}`)),
+  suggestDismiss: (domain: string, queued = false) =>
+    req<S['Ok']>('DELETE', v1(`/suggest/${encodeURIComponent(domain)}${queued ? '?queued=1' : ''}`)),
   // what the body leaves out stays as it is; 400 bad_settings carries a message for the person
   suggestSettings: (s: Partial<SuggestSettings>) => req<SuggestSettings>('PUT', v1('/suggest/settings'), s),
 

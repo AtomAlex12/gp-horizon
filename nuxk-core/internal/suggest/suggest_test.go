@@ -209,13 +209,8 @@ func newService(t *testing.T, p Prober, rt Router, desync bool) (*Service, *stat
 
 // drain runs the worker's job for everything queued.
 func drain(s *Service) {
-	for {
-		select {
-		case d := <-s.queue:
-			s.process(context.Background(), d)
-		default:
-			return
-		}
+	for domain := s.nextCheck(); domain != ""; domain = s.nextCheck() {
+		s.process(context.Background(), domain)
 	}
 }
 
@@ -297,8 +292,91 @@ func TestDismissSticksForScansNotForExplicitChecks(t *testing.T) {
 	if q := s.Check([]string{"claude.ai"}, true); len(q.Queued) != 1 {
 		t.Errorf("explicit check must redo it: %+v", q)
 	}
-	if err := s.Dismiss("claude.ai"); !errors.Is(err, ErrNotFound) {
-		t.Errorf("can't dismiss what is still being checked: %v", err)
+	if err := s.Dismiss("claude.ai"); err != nil {
+		t.Errorf("dismiss a retry while it is still queued: %v", err)
+	}
+}
+
+func TestDismissQueuedCheckFreesSlotAndPersists(t *testing.T) {
+	p := newFake()
+	s, st, _ := newService(t, p, nil, false)
+	names := make([]string, maxQueue)
+	for i := range names {
+		names[i] = string(rune('a'+i)) + ".example"
+	}
+	if q := s.Check(names, true); len(q.Queued) != maxQueue {
+		t.Fatalf("fill queue: %+v", q)
+	}
+	domain := names[0]
+	if got := item(t, s, domain); !got.Queued {
+		t.Fatal("waiting check is not marked queued")
+	}
+	if err := s.Dismiss(domain); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Overview().Busy; got != maxQueue-1 {
+		t.Fatalf("busy after dismissal: %d", got)
+	}
+	reloaded := New(p, st, nil, nil)
+	if got := item(t, reloaded, domain); got.State != StateDismissed || got.Queued {
+		t.Fatalf("reloaded dismissal: %+v", got)
+	}
+	if q := reloaded.Check([]string{domain}, false); len(q.Queued) != 0 {
+		t.Fatalf("automatic scan requeued the dismissed domain: %+v", q)
+	}
+	if q := s.Check([]string{"replacement.example"}, true); len(q.Queued) != 1 {
+		t.Fatalf("queue slot was not freed: %+v", q)
+	}
+	drain(s)
+	if walked := p.walked(domain); len(walked) != 0 {
+		t.Fatalf("dismissed job was probed: %v", walked)
+	}
+	if got := s.Overview().Busy; got != 0 {
+		t.Fatalf("busy after draining queue: %d", got)
+	}
+}
+
+func TestDismissedCheckDoesNotConsumeRetry(t *testing.T) {
+	const domain = "retry.example"
+	p := newFake()
+	p.set(domain, probe.ViaDirect, opened(200, 0))
+	s, _, _ := newService(t, p, nil, false)
+	s.Check([]string{domain, "next.example"}, true)
+	if err := s.Dismiss(domain); err != nil {
+		t.Fatal(err)
+	}
+	if q := s.Check([]string{domain}, true); len(q.Queued) != 1 {
+		t.Fatalf("could not retry explicitly: %+v", q)
+	}
+	s.process(context.Background(), s.nextCheck())
+	if got := item(t, s, domain); got.State != StateChecking || len(p.walked(domain)) != 0 || s.Overview().Busy != 1 {
+		t.Fatalf("retry ran before previous queued work: %+v", got)
+	}
+	drain(s)
+	if got := item(t, s, domain); got.State != StateReady || got.Verdict != "ok" || s.Overview().Busy != 0 {
+		t.Fatalf("retry did not complete: %+v", got)
+	}
+}
+
+func TestDismissDoesNotInterruptDequeuedCheck(t *testing.T) {
+	const domain = "active.example"
+	p := newFake()
+	p.set(domain, probe.ViaDirect, opened(200, 0))
+	s, _, _ := newService(t, p, nil, false)
+	s.Check([]string{domain}, true)
+	next := s.nextCheck()
+	if got := item(t, s, domain); got.Queued {
+		t.Fatal("dequeued check still looks cancellable")
+	}
+	if err := s.Dismiss(domain); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("dismiss while running: %v", err)
+	}
+	if q := s.Check([]string{domain}, true); len(q.Queued) != 0 || s.Overview().Busy != 1 {
+		t.Fatalf("forced retry overtook the active check: %+v", q)
+	}
+	s.process(context.Background(), next)
+	if got := item(t, s, domain); got.State != StateReady || got.Verdict != "ok" || s.Overview().Busy != 0 {
+		t.Fatalf("active check did not complete: %+v", got)
 	}
 }
 
@@ -399,7 +477,7 @@ func TestProcessStoppingDropsTheCheck(t *testing.T) {
 	s.Check([]string{"x.example"}, true)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s.process(ctx, <-s.queue)
+	s.process(ctx, s.nextCheck())
 	if ov := s.Overview(); len(ov.Items) != 0 || ov.Busy != 0 {
 		t.Fatalf("%+v", ov)
 	}

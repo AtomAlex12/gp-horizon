@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -29,11 +30,9 @@ import (
 	"nuxk.dev/horizon/core/internal/core"
 	"nuxk.dev/horizon/core/internal/dns"
 	"nuxk.dev/horizon/core/internal/engine"
-	"nuxk.dev/horizon/core/internal/engine/amneziawg"
 	"nuxk.dev/horizon/core/internal/engine/keeneticwg"
 	"nuxk.dev/horizon/core/internal/engine/nfqws2"
 	"nuxk.dev/horizon/core/internal/engine/usque"
-	"nuxk.dev/horizon/core/internal/engine/warp"
 	"nuxk.dev/horizon/core/internal/engine/xray"
 	"nuxk.dev/horizon/core/internal/logbuf"
 	"nuxk.dev/horizon/core/internal/node"
@@ -45,6 +44,7 @@ import (
 	"nuxk.dev/horizon/core/internal/state"
 	"nuxk.dev/horizon/core/internal/suggest"
 	"nuxk.dev/horizon/core/internal/update"
+	"nuxk.dev/horizon/core/internal/warpscout"
 )
 
 // Set by -ldflags at build time (see VERSION at the repo root and the Makefile).
@@ -130,26 +130,36 @@ func main() {
 	// missing scripts every 5s and show two permanently "unknown" cards.
 	//   MVP-1: usque   MVP-2: + nfqws2   MVP-3: + xray
 	reg := engine.NewRegistry()
-	var warpMux *warp.Mux
 	var planeIntent plane.Desired
 	if err := st.LoadJSON("plane", &planeIntent); err != nil {
 		slog.Warn("warp: не удалось прочитать состояние маршрутизации", "err", err)
 	}
-	var nativeWarp string
-	if cfg.Engines.Usque != "" && (cfg.WarpNativeIface != "" || cfg.WarpAWGAddr != "" || planeIntent.WarpTransport == plane.WarpAWG) {
-		if _, err := os.Stat(cfg.Engines.Usque); err == nil {
-			var awg engine.Engine
-			if cfg.Plane.Backend == "keenetic" && cfg.Plane.Apply {
-				if native := keeneticwg.New(cfg.WarpNativeIface, cfg.WarpNativeDevice); native != nil && (planeIntent.WarpTransport != plane.WarpAWG || planeIntent.WarpNativeIface == cfg.WarpNativeIface) {
-					awg, nativeWarp = native, cfg.WarpNativeIface
-				} else if planeIntent.WarpNativeIface == "" && cfg.WarpAWGAddr != "" {
-					if fi, err := os.Stat(cfg.WarpAWGDriver); err == nil && fi.Mode().IsRegular() {
-						awg = amneziawg.New(cfg.WarpAWGDriver, filepath.Join(cfg.StateDir, "warp-awg.conf"))
-					}
-				}
+	var pendingNativeWarp string
+	if cfg.Plane.Backend == "keenetic" && cfg.Plane.Apply && planeIntent.WarpTransport == plane.WarpAWG && planeIntent.WarpNativeIface == "" {
+		if native := keeneticwg.New(cfg.WarpNativeIface, cfg.WarpNativeDevice); native != nil {
+			recoverCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			err := adoptManualNativeWarp(recoverCtx, cfg, st, native)
+			cancel()
+			if err == nil {
+				planeIntent.WarpNativeIface = native.NativeInterface()
+			} else {
+				pendingNativeWarp = native.NativeInterface()
+				slog.Warn("warp: не удалось принять штатный маршрут", "err", err)
 			}
-			warpMux = warp.New(usque.New(cfg.Engines.Usque), awg, planeIntent.WarpTransport)
 		}
+	}
+	warpRuntime := makeWarp(cfg, planeIntent)
+	warpMux := warpRuntime.mux
+	scout := warpscout.New(cfg.WarpScoutCommand, filepath.Join(cfg.StateDir, "warpscout"))
+	var nativeWarp string
+	if warpRuntime.native != nil {
+		warpMux.ConfigureNativeRunIntent(st)
+		nativeWarp = warpRuntime.native.NativeInterface()
+		restore, cancel := context.WithTimeout(context.Background(), 16*time.Second)
+		if err := restoreNativeWarpProfile(restore, warpRuntime.native, planeIntent, scout); err != nil {
+			slog.Warn("warp: не удалось сверить сохранённый профиль WireGuard Keenetic", "err", err)
+		}
+		cancel()
 	}
 	for _, w := range []struct {
 		kind   engine.Kind
@@ -196,9 +206,10 @@ func main() {
 	case "", "off":
 	case "keenetic":
 		pc := plane.Config{
-			WarpNativeIface: nativeWarp,
-			Ifaces:          map[plane.Mode]string{plane.ModeWarp: cfg.Plane.IfaceWarp, plane.ModeVless: cfg.Plane.IfaceVless},
-			Apply:           cfg.Plane.Apply, V6Deny: cfg.Plane.V6Deny, Every: cfg.Plane.Every,
+			WarpNativeIface:     nativeWarp,
+			WarpNativeCandidate: pendingNativeWarp,
+			Ifaces:              map[plane.Mode]string{plane.ModeWarp: cfg.Plane.IfaceWarp, plane.ModeVless: cfg.Plane.IfaceVless},
+			Apply:               cfg.Plane.Apply, V6Deny: cfg.Plane.V6Deny, Every: cfg.Plane.Every,
 		}
 		if _, ok := reg.Get(engine.KindNfqws2); ok {
 			// «DPI» list → nfqws2 hostlist, through the controller so it is
@@ -209,9 +220,21 @@ func main() {
 		}
 		router := keenetic.New(cfg.Plane.RCI)
 		pm = plane.NewManager(router, st, pc)
-		if warpMux != nil && warpMux.Status().Available && nativeWarp == "" {
-			pm.AWG = &entware.Routing{Addr: cfg.WarpAWGAddr, RouterDNS: cfg.DNSRouterAddr(),
-				Script: engine.Exec{Script: cfg.WarpAWGDriver}, RCI: router, Store: st}
+		entwareRouting := &entware.Routing{Addr: warpRuntime.addr, RouterDNS: cfg.DNSRouterAddr(),
+			Script: engine.Exec{Script: cfg.WarpAWGDriver}, RCI: router, Store: st}
+		pm.CleanupInactiveAWG = func(ctx context.Context) error {
+			if fi, err := os.Stat(cfg.WarpAWGDriver); err == nil && fi.Mode().IsRegular() {
+				if err := entwareRouting.Script.Action(ctx, "stop-if-owned"); err != nil {
+					return err
+				}
+			}
+			return entwareRouting.Set(ctx, nil, false)
+		}
+		if warpRuntime.userspace {
+			pm.AWG = entwareRouting
+		}
+		if warpMux != nil && nativeWarp != "" {
+			warpMux.ConfigureNativeRecovery(pm.CheckNativeWarpOwnership)
 		}
 		ctl.PlaneStatus = func() any { return pm.Status() }
 		// nfqws2's probe skips what goes into a tunnel: the person's own
@@ -341,6 +364,7 @@ func main() {
 	sg.DNS = dnsSvc
 	go sg.Run(ctx)
 
+	defer func() { _ = scout.Stop() }()
 	srv := &http.Server{
 		Addr: cfg.Listen,
 		Handler: api.NewRouter(api.Deps{
@@ -349,6 +373,7 @@ func main() {
 			WebRoot: cfg.WebRoot, Token: cfg.APIToken, Auth: guard, Logs: logs, Debug: dbg,
 			Node:   nd,
 			Update: upd, DNS: dnsSvc, Warp: warpMux, Life: ctx,
+			Scout: scout,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -401,6 +426,19 @@ func presence(id string, snap core.Snapshot, d *dns.Service, pm *plane.Manager, 
 			}
 		}
 		return p
+	}
+	if id == "scout" {
+		if warpscout.Available(cfg.WarpScoutCommand, filepath.Join(cfg.StateDir, "warpscout")) {
+			return update.Presence{Installed: true}
+		}
+		if runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64" {
+			return update.Presence{Cannot: "Подписанная поставка WARPSCOUT доступна для ARM64 и x86-64"}
+		}
+		_, err := os.Lstat(cfg.WarpScoutCommand)
+		if cfg.WarpScoutCommand != "/opt/libexec/nuxk/warpscout" || !os.IsNotExist(err) {
+			return update.Presence{Cannot: "Проверьте путь WARP_SCOUT_COMMAND"}
+		}
+		return update.Presence{}
 	}
 	if id == "smartdns" {
 		var sd *dns.SmartDNSState

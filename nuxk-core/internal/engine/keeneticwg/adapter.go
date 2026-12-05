@@ -4,10 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"nuxk.dev/horizon/core/internal/engine"
@@ -17,23 +21,27 @@ import (
 var validID = regexp.MustCompile("^Wireguard[0-9]{1,3}$")
 var validDevice = regexp.MustCompile("^nwg[0-9]{1,3}$")
 
-// Adapter controls a dedicated tunnel already imported in KeeneticOS.
+// Adapter controls a dedicated WireGuard tunnel in KeeneticOS.
 type Adapter struct {
-	id, device string
-	run, trace func(context.Context, string) (string, error)
+	id, device          string
+	run, trace          func(context.Context, string) (string, error)
+	writeProfileCommand func(context.Context, string) error
+	inventory           func(context.Context) (map[string]nativeInterface, error)
+	configured          atomic.Bool
+	profileID           atomic.Pointer[string]
 }
 
 func New(id, device string) *Adapter {
 	if !validID.MatchString(id) || !validDevice.MatchString(device) {
 		return nil
 	}
-	return &Adapter{id: id, device: device, run: command, trace: cloudflare}
+	return &Adapter{id: id, device: device, run: command, trace: cloudflare, writeProfileCommand: writeNativeProfileCommand}
 }
 
 func (a *Adapter) Kind() engine.Kind                                  { return engine.KindUsque }
 func (a *Adapter) KernelInterface() string                            { return a.device }
 func (a *Adapter) NativeInterface() string                            { return a.id }
-func (a *Adapter) ProfileConfigured() bool                            { return true }
+func (a *Adapter) ProfileConfigured() bool                            { return !a.Provisionable() || a.configured.Load() }
 func (a *Adapter) ApplyRouting(context.Context, engine.Routing) error { return nil }
 
 func command(ctx context.Context, line string) (string, error) {
@@ -56,13 +64,19 @@ func cloudflare(ctx context.Context, iface string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "/opt/bin/curl", "-4fsS", "--noproxy", "*", "--interface", "if!"+iface,
-		"--max-time", "10", "https://www.cloudflare.com/cdn-cgi/trace").Output()
+		"--max-time", "10", "--resolve", "one.one.one.one:443:1.1.1.1",
+		"https://one.one.one.one/cdn-cgi/trace").Output()
 	return string(out), err
 }
 
 func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 	info := engine.Info{Kind: a.Kind(), Iface: a.device, Health: engine.HealthDown,
 		Detail: map[string]string{"transport": plane.WarpAWG, "tunnel_state": "disconnected"}}
+	if a.Provisionable() {
+		if present, err := a.managedPresent(ctx); err != nil || !present {
+			return info, err
+		}
+	}
 	out, err := a.run(ctx, "show interface "+a.id)
 	if err != nil {
 		return info, err
@@ -88,6 +102,13 @@ func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 		return info, errors.New("выбранный интерфейс WireGuard не найден в KeeneticOS")
 	}
 	info.Running = state == "up"
+	for _, counter := range []string{"rx_bytes", "tx_bytes"} {
+		data, err := os.ReadFile(filepath.Join("/sys/class/net", a.device, "statistics", counter))
+		value := strings.TrimSpace(string(data))
+		if _, parseErr := strconv.ParseUint(value, 10, 64); err == nil && parseErr == nil {
+			info.Detail[counter] = value
+		}
+	}
 	if info.Running {
 		info.Health = engine.HealthDegraded
 		if online == "yes" {
@@ -104,6 +125,9 @@ func (a *Adapter) Preflight(ctx context.Context) error {
 }
 
 func (a *Adapter) set(ctx context.Context, enabled bool) error {
+	if enabled && !a.ProfileConfigured() {
+		return errNativeMissing
+	}
 	info, err := a.Info(ctx)
 	if err != nil || info.Running == enabled {
 		return err
@@ -133,7 +157,12 @@ func (a *Adapter) Restart(ctx context.Context) error {
 
 func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 	start := time.Now()
-	p := engine.Probe{TS: start.Unix()}
+	p := engine.Probe{TS: start.Unix(), Detail: map[string]string{"transport": plane.WarpAWG}}
+	if a.Provisionable() {
+		if present, err := a.managedPresent(ctx); err != nil || !present {
+			return p, err
+		}
+	}
 	out, err := a.trace(ctx, a.device)
 	if err != nil {
 		p.Reason = "no-response"
@@ -144,7 +173,7 @@ func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 		}
 		return p, nil
 	}
-	p.Detail = make(map[string]string)
+	var address netip.Addr
 	for _, line := range strings.Split(out, "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
@@ -154,12 +183,17 @@ func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 		case "warp", "colo", "loc":
 			p.Detail[k] = v
 		case "ip":
-			p.EgressIP = v
+			address, _ = netip.ParseAddr(v)
 		}
 	}
 	p.RTTms = float64(time.Since(start).Milliseconds())
-	p.OK = p.Detail["warp"] == "on" || p.Detail["warp"] == "plus"
-	if !p.OK {
+	p.OK = address.IsValid() && (p.Detail["warp"] == "on" || p.Detail["warp"] == "plus")
+	switch {
+	case p.OK:
+		p.EgressIP = address.String()
+	case !address.IsValid():
+		p.Reason = "no-response"
+	default:
 		p.Reason = "warp-off"
 	}
 	return p, nil

@@ -14,15 +14,25 @@ import (
 )
 
 func (d Deps) handleWarpTransport(w http.ResponseWriter, _ *http.Request) {
-	status := warp.Status{Transport: plane.WarpUSQUE}
+	status := warp.Status{Transport: plane.WarpUSQUE, UnavailableReason: "для переключения WARP установите USQUE"}
 	configured := false
 	if d.Warp != nil {
-		status = d.Warp.Status()
+		status = d.Warp.ProfileStatus()
 		configured = d.Warp.ProfileConfigured()
 	}
 	installed := status.NativeInterface != "" || amneziawg.Installed()
 	status.AWGInstalled, status.ProfileConfigured = &installed, &configured
 	writeJSON(w, http.StatusOK, status)
+}
+
+func (d Deps) handleCheckWarpTunnels(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	checks, err := d.Warp.CheckTunnels(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusConflict, "warp_busy", warp.ErrTunnelCheckBusy.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, checks)
 }
 
 func (d Deps) handleSetWarpProfile(w http.ResponseWriter, r *http.Request) {
@@ -63,7 +73,7 @@ func (d Deps) handleSetWarpTransport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if d.Warp == nil || d.Plane == nil {
-		writeErr(w, http.StatusConflict, "warp_unavailable", "AmneziaWG не настроен на роутере")
+		writeErr(w, http.StatusConflict, "warp_unavailable", "для переключения WARP нужны USQUE и маршрутизация Keenetic")
 		return
 	}
 	life := d.Life

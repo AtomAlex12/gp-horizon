@@ -50,6 +50,12 @@ type Engine interface {
 	ApplyRouting(ctx context.Context, r Routing) error
 }
 
+// RunIntentAction lets an adapter serialize a user action and its persisted
+// run intent with other operations that change the active transport.
+type RunIntentAction interface {
+	RunAction(ctx context.Context, action string, record func() error) error
+}
+
 // Info is the common state shape. Adapters fill Detail with engine-specifics.
 type Info struct {
 	Kind      Kind              `json:"kind"`

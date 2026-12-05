@@ -11,11 +11,13 @@ import (
 )
 
 type fakeEnd struct {
-	kind  string
-	log   *[]string
-	up    bool
-	bad   bool
-	stuck bool
+	kind     string
+	log      *[]string
+	up       bool
+	bad      bool
+	stuck    bool
+	startErr error
+	stopErr  error
 }
 
 func (e *fakeEnd) Kind() engine.Kind { return engine.KindUsque }
@@ -24,6 +26,9 @@ func (e *fakeEnd) Info(context.Context) (engine.Info, error) {
 }
 func (e *fakeEnd) Start(context.Context) error {
 	*e.log = append(*e.log, "start:"+e.kind)
+	if e.startErr != nil {
+		return e.startErr
+	}
 	e.up = true
 	return nil
 }
@@ -32,7 +37,20 @@ func (e *fakeEnd) Stop(context.Context) error {
 	if !e.stuck {
 		e.up = false
 	}
-	return nil
+	return e.stopErr
+}
+
+func TestSwitchRecoversWhenCandidateNeverStarted(t *testing.T) {
+	var log []string
+	old := &fakeEnd{kind: "usque", log: &log, up: true}
+	next := &fakeEnd{kind: "awg", log: &log, startErr: errors.New("не наш интерфейс"), stopErr: errors.New("не наш интерфейс")}
+	err := switchTransport(context.Background(), old, next, switchHooks{
+		prepare: func(context.Context) error { return nil },
+		restore: func(context.Context) error { return nil },
+	})
+	if err == nil || !old.up || next.up {
+		t.Fatalf("USQUE not restored: %v (%v)", log, err)
+	}
 }
 func (e *fakeEnd) Restart(context.Context) error { return errors.New("unexpected restart") }
 func (e *fakeEnd) Probe(context.Context, []string) (engine.Probe, error) {
@@ -53,6 +71,23 @@ func TestSwitchCommitsAfterProbeAndBinding(t *testing.T) {
 	})
 	want := []string{"prepare", "stop:usque", "start:awg", "probe:awg", "bind", "commit"}
 	if err != nil || old.up || !next.up || !reflect.DeepEqual(log, want) {
+		t.Fatalf("got %v (%v), want %v", log, err, want)
+	}
+}
+
+func TestSwitchRestoresProfileBeforeRestart(t *testing.T) {
+	var log []string
+	e := &fakeEnd{kind: "awg", log: &log, up: true, bad: true}
+	err := switchTransport(context.Background(), e, e, switchHooks{
+		prepare: func(context.Context) error { return nil },
+		stage:   func() error { log = append(log, "profile:new"); return nil },
+		unstage: func() error { log = append(log, "profile:old"); return nil },
+		bind:    func(context.Context) error { return nil },
+		restore: func(context.Context) error { return nil },
+		commit:  func() error { return nil },
+	})
+	want := []string{"stop:awg", "profile:new", "start:awg", "probe:awg", "stop:awg", "profile:old", "start:awg"}
+	if err == nil || !e.up || !reflect.DeepEqual(log, want) {
 		t.Fatalf("got %v (%v), want %v", log, err, want)
 	}
 }

@@ -139,8 +139,12 @@
   const dismiss = (s: Suggestion) =>
     act(
       s.domain,
-      () => api.suggestDismiss(s.domain),
-      s.state === 'accepted' ? `${s.domain} убран из «Решений»; в списке он остался.` : `${s.domain} скрыт.`,
+      () => api.suggestDismiss(s.domain, s.queued),
+      s.queued
+        ? `${s.domain} убран из очереди.`
+        : s.state === 'accepted'
+          ? `${s.domain} убран из «Решений». Домен остался в списке маршрутизации.`
+          : `${s.domain} скрыт.`,
     );
 
   const items = $derived(ov?.items ?? []);

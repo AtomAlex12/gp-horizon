@@ -10,6 +10,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -84,7 +85,8 @@ type Path struct {
 type Item struct {
 	Domain    string `json:"domain"`
 	State     State  `json:"state"`
-	Source    string `json:"source"` // user | scan | dns
+	Queued    bool   `json:"queued,omitempty"` // only set in Overview, while the check can be dismissed
+	Source    string `json:"source"`           // user | scan | dns
 	Verdict   string `json:"verdict,omitempty"`
 	Mode      string `json:"mode,omitempty"` // desync | warp | vless; empty = nothing to route
 	Alt       string `json:"alt,omitempty"`  // another way that was measured and is good enough
@@ -179,13 +181,14 @@ type Service struct {
 
 	now func() time.Time
 
-	queue     chan string
-	mu        sync.Mutex
-	items     map[string]*Item
-	busy      int
-	set       Settings
-	ref       Reference
-	accepting map[string]bool // an Accept is between its checks and the plane
+	queue      []string
+	queueReady chan struct{}
+	mu         sync.Mutex
+	items      map[string]*Item
+	busy       int
+	set        Settings
+	ref        Reference
+	accepting  map[string]bool // an Accept is between its checks and the plane
 
 	// the worker's own (Run's goroutine)
 	lastDiscover time.Time
@@ -201,7 +204,7 @@ type file struct {
 // stopped is dropped, not shown as stuck.
 func New(p Prober, st Store, rt Router, desync func() bool) *Service {
 	s := &Service{P: p, Store: st, Router: rt, Desync: desync, now: time.Now,
-		queue: make(chan string, maxQueue), items: map[string]*Item{}, accepting: map[string]bool{}, passed: map[string]time.Time{}}
+		queueReady: make(chan struct{}, 1), items: map[string]*Item{}, accepting: map[string]bool{}, passed: map[string]time.Time{}}
 	f := file{Settings: DefaultSettings()} // what the file leaves out keeps its default
 	if err := st.LoadJSON(stateKey, &f); err != nil {
 		slog.Warn("suggest: stored suggestions unreadable, starting empty", "err", err)
@@ -240,12 +243,37 @@ func (s *Service) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case d := <-s.queue:
-			s.process(ctx, d)
+		case <-s.queueReady:
+			if domain := s.nextCheck(); domain != "" {
+				s.process(ctx, domain)
+			}
 		case <-t.C:
 			s.verifyDue(ctx)
 			s.discover()
 		}
+	}
+}
+
+// nextCheck and Dismiss share the lock so a check is either removed from the
+// queue or handed to the worker. A retry is always appended as a new entry.
+func (s *Service) nextCheck() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.queue) == 0 {
+		return ""
+	}
+	domain := s.queue[0]
+	s.queue = slices.Delete(s.queue, 0, 1)
+	if len(s.queue) > 0 {
+		s.signalQueue()
+	}
+	return domain
+}
+
+func (s *Service) signalQueue() {
+	select {
+	case s.queueReady <- struct{}{}:
+	default:
 	}
 }
 
@@ -280,7 +308,7 @@ func (s *Service) process(ctx context.Context, domain string) {
 		return
 	}
 	if old == nil || old.State != StateChecking {
-		return // dismissed or removed while probing
+		return // no longer has a pending record
 	}
 	it.Source = old.Source
 	if it.Source == SourceDNS && quiet(it) {
@@ -363,16 +391,17 @@ func (s *Service) enqueue(domains []string, force bool, source string) Queued {
 			out.Skipped = append(out.Skipped, Skip{d, "проверен недавно"})
 			continue
 		}
-		select {
-		case s.queue <- d:
-			s.items[d] = &Item{Domain: d, State: StateChecking, Source: source}
-			s.busy++
-			s.mu.Unlock()
-			out.Queued = append(out.Queued, d)
-		default:
+		if len(s.queue) >= maxQueue {
 			s.mu.Unlock()
 			out.Skipped = append(out.Skipped, Skip{d, "очередь заполнена, повторите позже"})
+			continue
 		}
+		s.items[d] = &Item{Domain: d, State: StateChecking, Source: source}
+		s.queue = append(s.queue, d)
+		s.busy++
+		s.signalQueue()
+		s.mu.Unlock()
+		out.Queued = append(out.Queued, d)
 	}
 	return out
 }
@@ -382,7 +411,9 @@ func (s *Service) Overview() Overview {
 	s.mu.Lock()
 	items := make([]Item, 0, len(s.items))
 	for _, it := range s.items {
-		items = append(items, *it)
+		snapshot := *it
+		snapshot.Queued = snapshot.State == StateChecking && slices.Contains(s.queue, snapshot.Domain)
+		items = append(items, snapshot)
 	}
 	busy, set, ref := s.busy, s.set, s.ref
 	s.mu.Unlock()
@@ -453,13 +484,38 @@ func (s *Service) Accept(domain, mode string) error {
 }
 
 // Dismiss hides a suggestion; a later scan won't bring it back, and it is
-// never measured again on its own.
+// never measured again on its own. Queued checks may be removed before they run.
 func (s *Service) Dismiss(domain string) error {
+	return s.dismiss(domain, false)
+}
+
+var ErrNotQueued = errors.New("Домен уже вышел из очереди проверки")
+
+// CancelQueued dismisses a waiting check without hiding a completed result.
+func (s *Service) CancelQueued(domain string) error {
+	return s.dismiss(domain, true)
+}
+
+func (s *Service) dismiss(domain string, queuedOnly bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	it, ok := s.items[domain]
-	if !ok || it.State == StateChecking || s.accepting[domain] {
+	if !ok || s.accepting[domain] {
 		return ErrNotFound
+	}
+	if queuedOnly && it.State != StateChecking {
+		return ErrNotQueued
+	}
+	if it.State == StateChecking {
+		index := slices.Index(s.queue, domain)
+		if index == -1 {
+			if queuedOnly {
+				return ErrNotQueued
+			}
+			return ErrNotFound
+		}
+		s.queue = slices.Delete(s.queue, index, index+1)
+		s.busy--
 	}
 	it.State, it.VerifyDue = StateDismissed, 0
 	s.saveLocked()

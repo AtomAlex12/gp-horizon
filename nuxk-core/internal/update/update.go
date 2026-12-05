@@ -358,15 +358,17 @@ func (u *Updater) startLocked(version string) error {
 
 // script: one run of the router's `nuxk` from the panel.
 type script struct {
-	args   []string // nuxk's arguments
-	status string   // its report file in Dir
-	log    string   // its output in Dir
-	first  string   // the status until the script's own first report
-	env    []string // more for it, NUXK_*
+	args         []string // nuxk's arguments
+	status       string   // its report file in Dir
+	log          string   // its output in Dir
+	first        string   // the status until the script's own first report
+	env          []string // more for it, NUXK_*
+	noHandoff    bool     // package installation that leaves this agent running
+	scoutInstall bool     // publish sanitized WARPSCOUT install events to the common log
 }
 
-// spawn starts `sh nuxk ARGS` in the background, apart from this agent (it
-// restarts the agent on the way) and returns at once; the script reports
+// spawn starts `sh nuxk ARGS` in the background, apart from this agent,
+// and returns at once; the script reports
 // into its status file.
 func (u *Updater) spawn(sc script) error {
 	if err := os.MkdirAll(u.o.Dir, 0o700); err != nil {
@@ -384,7 +386,7 @@ func (u *Updater) spawn(sc script) error {
 		logf.Close()
 		return err
 	}
-	if u.o.Handoff != nil {
+	if !sc.noHandoff && u.o.Handoff != nil {
 		if err := u.o.Handoff(); err != nil {
 			slog.Warn("update: logins not handed over", "err", err)
 		}
@@ -402,15 +404,24 @@ func (u *Updater) spawn(sc script) error {
 		_ = writeFile(status, strings.Replace(st, "state running", "state failed", 1)+"message не запустилась команда nuxk: "+err.Error()+"\n")
 		return err
 	}
+	if sc.scoutInstall {
+		slog.Info("WARPSCOUT: установка запущена", "component", "warpscout")
+	}
 	go func() {
-		_ = cmd.Wait()
+		err := cmd.Wait()
 		logf.Close()
+		if sc.scoutInstall {
+			if err != nil {
+				slog.Warn("WARPSCOUT: установка завершилась с ошибкой", "component", "warpscout")
+			} else {
+				slog.Info("WARPSCOUT: установка завершена", "component", "warpscout")
+			}
+		}
 	}()
 	return nil
 }
 
-// busy: an update or a component install is going — one at a time, both
-// change the router and restart the agent.
+// busy: updates and component installs share one slot.
 func (u *Updater) busy() bool {
 	for _, f := range []string{statusFile, componentStatus} {
 		if r := u.readRunAt(f, ""); r != nil && r.State == "running" {

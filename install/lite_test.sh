@@ -32,7 +32,7 @@ ssh-keygen -q -t ed25519 -N "" -C "test release key" -f "$ROOT/key"
 printf 'release@nuxk-horizon namespaces="nuxk-release" %s\n' "$(cut -d' ' -f1,2 "$ROOT/key.pub")" >"$ROOT/signers"
 
 # --- a release, as `make release` lays it out and release.yml signs it -------------------
-release() { # release VERSION [broken] — broken: an agent that never answers
+release() { # release VERSION [broken] [scout] — broken: an agent that never answers
     v=$1
     rm -rf "${REL:?}"/*
     cat >"$REL/nuxk-core-x86_64" <<EOF
@@ -62,6 +62,12 @@ EOF
     cp "$TOP/engines/nuxk-smartdns/S53smartdns-nuxk" "$REL/"
     echo "# release $v" >>"$REL/S53smartdns-nuxk"
     printf '#!/bin/sh\n# release %s\n' "$v" >"$REL/warp-awg-device"
+    case "${3:-}" in
+        '') ;;
+        unusable) printf '#!/bin/sh\nexit 1\n' >"$REL/warpscout-x86_64" ;;
+        *) printf '#!/bin/sh\n[ "$1" = version ] || exit 1\necho %s\n' "$3" >"$REL/warpscout-x86_64" ;;
+    esac
+    cp "$REL/nuxk-core-x86_64" "$REL/nuxk-core-mipsel"
     sed "s/^VERSION=\"@VERSION@\"/VERSION=\"$v\"/" "$LITE" >"$REL/nuxk-lite.sh"
     mkdir -p "$ROOT/web/assets" && echo "<!doctype html><title>nuxk $v</title>" >"$ROOT/web/index.html" && echo 1 >"$ROOT/web/assets/app.js"
     tar -C "$ROOT/web" -czf "$REL/nuxk-web-lite-$v.tar.gz" .
@@ -96,7 +102,7 @@ cat >"$BIN/opkg" <<EOF
 #!/bin/sh
 echo "opkg \$*" >>"$ROOT/opkg.log"
 case "\$1" in
-print-architecture) echo "arch all 1"; echo "arch noarch 1"; echo "arch x64-3.2 10" ;;
+print-architecture) echo "arch all 1"; echo "arch noarch 1"; echo "arch \${TEST_OPKG_ARCH:-x64-3.2} 10" ;;
 list-installed) [ -n "\${2:-}" ] && grep "^\$2 " "$STATE" || cat "$STATE" ;;
 update) echo "Downloading ..." ;;
 install) shift; for p in "\$@"; do case "\$p" in --*) continue ;; esac; echo "Installing \$p"
@@ -163,8 +169,10 @@ has() { grep -c -- "$2" "$1" 2>/dev/null || true; } # has FILE TEXT → count
 f() { echo "$NUXK_ROOT$1"; }
 SH="${SH:-sh}" # the shell under test: SH="busybox sh" is the router's
 lite() { $SH "$LITE" "$@" >"$ROOT/out" 2>&1; }
+SCOUT=$(f /opt/libexec/nuxk/warpscout)
+scout_version() { if [ -x "$SCOUT" ]; then "$SCOUT" version; else echo absent; fi; }
 
-release 0.3.0
+release 0.3.0 '' 0.16.0
 
 # 1. a file that isn't the release's: refused before anything is written
 cp "$REL/nuxk-core-x86_64" "$ROOT/good"
@@ -199,6 +207,7 @@ check "started" "$(has "$ROOT/out" 'nuxk-core отвечает')" "1"
 check "the panel's address" "$(has "$ROOT/out" 'Панель   http://192.168.9.1:4141')" "1"
 check "no temp left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
 check "first install: no agent to check the signature yet" "$(has "$ROOT/out" 'подпись релиза проверит уже установленный агент')" "1"
+check "first install: WARPSCOUT from the signed bundle" "$(scout_version)" "0.16.0"
 
 # 3. again: nothing to do — but a router set up before this installer gets
 # the nuxk command; the agent now there checks the release's signature
@@ -252,7 +261,7 @@ nuxk() { $SH "$(f /opt/bin/nuxk)" "$@" >"$ROOT/out" 2>&1; }
 RUN="$ROOT/update-run"
 panel() { NUXK_STATUS=$RUN NUXK_FROM=$1 NUXK_STARTED=1700000000 nuxk update --yes; }
 agent() { "$(f /opt/usr/bin/nuxk-core)" -version | cut -d' ' -f2; }
-release 0.3.1
+release 0.3.1 '' 0.16.1
 panel 0.3.0 || { cat "$ROOT/out"; exit 1; }
 [ -n "${SHOW:-}" ] && cat "$ROOT/out"
 check "update: new agent" "$(agent)" "0.3.1"
@@ -273,6 +282,7 @@ check "update: xray itself not downloaded again" "$(has "$ROOT/out" 'Xray-linux'
 check "update: new SmartDNS adapter" "$(has "$(f /opt/etc/init.d/S53smartdns-nuxk)" '# release 0.3.1')" "1"
 check "update: signed AWG driver installed" "$(has "$(f /opt/libexec/nuxk/warp-awg-device)" '# release 0.3.1')" "1"
 check "update: previous AWG driver kept" "$(has "$(f /opt/var/lib/nuxk/prev/warp-awg-device)" '# release 0.3.0')" "1"
+check "update: WARPSCOUT follows the signed bundle" "$(scout_version)" "0.16.1"
 check "update: the old SmartDNS adapter kept" "$(has "$(f /opt/var/lib/nuxk/prev/S53smartdns-nuxk)" '# release 0.3.0')" "1"
 check "update: SmartDNS itself not downloaded again" "$(has "$ROOT/out" 'smartdns-x86_64')" "0"
 
@@ -303,6 +313,7 @@ check "rollback: the command stays new" "$(has "$(f /opt/bin/nuxk)" 'VERSION="0.
 check "rollback: old xray adapter" "$(has "$(f /opt/etc/init.d/S52xray-nuxk)" '# release 0.3.0')" "1"
 check "rollback: old SmartDNS adapter" "$(has "$(f /opt/etc/init.d/S53smartdns-nuxk)" '# release 0.3.0')" "1"
 check "rollback: previous AWG driver restored" "$(has "$(f /opt/libexec/nuxk/warp-awg-device)" '# release 0.3.0')" "1"
+check "rollback: previous WARPSCOUT restored" "$(scout_version)" "0.16.0"
 check "rollback: nuxk DNS out of the DNS proxy first" "$(has "$ROOT/rci.log" '"parse":"no ip name-server 192.168.9.1:53053"')" "1"
 release 0.3.1
 nuxk update --yes || { cat "$ROOT/out"; exit 1; }
@@ -343,6 +354,7 @@ check "uninstall: nuxk DNS taken out of the DNS proxy" "$(has "$ROOT/rci.log" '"
 check "uninstall: xray kept by default" "$([ -x "$(f /opt/sbin/xray)" ] && echo kept || echo gone)" "kept"
 check "uninstall: SmartDNS goes with nuxk" "$([ -e "$(f /opt/sbin/smartdns)" ] || [ -e "$(f /opt/etc/init.d/S53smartdns-nuxk)" ] && echo left || echo gone)" "gone"
 check "uninstall: nfqws2's list stays" "$(has "$(f /opt/etc/nfqws2/lists/user.list)" 'youtube.com')" "1"
+check "uninstall: bundled WARPSCOUT gone" "$(scout_version)" "absent"
 
 # 14. an xray that dies at start (Go 1.26 on a 3.4 kernel): a whole install
 # skips VLESS and goes on; asked for by name, it's a failure
@@ -390,6 +402,27 @@ check "warp, no interface: said so" "$(has "$ROOT/out" 'интерфейса Opk
 echo usque >"$ROOT/ndm/OpkgTun0"
 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1
 check "warp, interface back: already there" "$(has "$ROOT/out" 'WARP уже стоит')" "1"
+
+# 17. a release with WARPSCOUT for another architecture is still installable.
+release 0.3.5 '' 0.16.1
+TEST_OPKG_ARCH=mipselsf-k3.4 nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "mipsel: core updates without a WARPSCOUT asset" "$(agent)/$(scout_version)" "0.3.5/absent"
+TEST_OPKG_ARCH=mipselsf-k3.4 lite scout --yes && check "mipsel: named Scout install fails" "exit 0" "exit 1"
+check "mipsel: named Scout install describes the alternative" "$(has "$ROOT/out" 'Импортируйте готовый профиль в KeeneticOS')" "1"
+
+# 18. An unavailable or incompatible optional Scout leaves core update usable.
+release 0.3.6 '' 0.16.0
+nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "scout update fixture installed" "$(agent)/$(scout_version)" "0.3.6/0.16.0"
+release 0.3.7 '' unusable
+nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "scout cannot start: core updated, old Scout kept" "$(agent)/$(scout_version)" "0.3.7/0.16.0"
+check "scout cannot start: update explains the skip" "$(has "$ROOT/out" 'WARPSCOUT не обновлён')" "1"
+release 0.3.8 '' 0.16.1
+rm -f "$REL/warpscout-x86_64"
+nuxk update --yes || { cat "$ROOT/out"; exit 1; }
+check "scout download failed: core updated, old Scout kept" "$(agent)/$(scout_version)" "0.3.8/0.16.0"
+check "scout download failed: no temporary files left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
 
 [ "$fail" = 0 ] && echo "all lite installer tests passed"
 exit "$fail"

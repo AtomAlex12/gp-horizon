@@ -12,8 +12,10 @@ import (
 // EngineState is one engine's last known Info plus its last active Probe.
 type EngineState struct {
 	engine.Info
-	Probe   *engine.Probe `json:"probe,omitempty"`
-	ProbeAt int64         `json:"probe_at,omitempty"` // unix seconds
+	Probe      *engine.Probe `json:"probe,omitempty"`
+	ProbeAt    int64         `json:"probe_at,omitempty"` // unix seconds
+	probeOrder uint64
+	infoOrder  uint64
 
 	// WantRun is the stored run intent (nil = unmanaged). LastError is the
 	// last failed controller or user action on this engine, cleared on success.

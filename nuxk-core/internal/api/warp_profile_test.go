@@ -48,3 +48,43 @@ func TestWarpProfileImportKeepsKeysPrivate(t *testing.T) {
 		t.Fatalf("profile permissions: %v", err)
 	}
 }
+
+func TestWarpTransportReportsPackageAndProfileIndependently(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix executable and profile modes")
+	}
+	if installed, _ := amneziawg.Bundle(); installed {
+		t.Skip("requires a host without the real Entware package")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	path := filepath.Join(dir, "warp-awg.conf")
+	mux := warp.New(nil, amneziawg.New("unused", path), "usque")
+	router := NewRouter(Deps{Token: "test-token", Warp: mux})
+	check := func(wantTools, wantProfile bool) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/warp/transport", nil)
+		r.Header.Set("Authorization", "Bearer test-token")
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		var got warp.Status
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK ||
+			got.AWGInstalled == nil || *got.AWGInstalled != wantTools ||
+			got.ProfileConfigured == nil || *got.ProfileConfigured != wantProfile {
+			t.Fatalf("status = %d %s, want tools=%v profile=%v", w.Code, w.Body, wantTools, wantProfile)
+		}
+	}
+	write := func(file, value string, mode os.FileMode) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(value), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(false, false)
+	write(path, "example profile exists", 0600)
+	check(false, true)
+	write(filepath.Join(dir, "amneziawg-go"), "#!/bin/sh\n", 0755)
+	check(false, true)
+	write(filepath.Join(dir, "awg"), "#!/bin/sh\n", 0755)
+	check(true, true)
+}
