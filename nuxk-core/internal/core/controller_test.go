@@ -177,6 +177,24 @@ func TestUnmanagedEngineIsLeftAlone(t *testing.T) {
 	}
 }
 
+func TestConvergeRecoversRunningNFQWS2AfterPackageUpdate(t *testing.T) {
+	n := &fakeEngine{kind: engine.KindNfqws2, running: true}
+	c, _ := newTestController(t, n)
+	wantRun := true
+	st := EngineState{Info: engine.Info{Kind: n.Kind(), Running: true,
+		Detail: map[string]string{"needs_repair": "1"}}, WantRun: &wantRun}
+	c.converge(t.Context(), n.Kind(), &st)
+	c.converge(t.Context(), n.Kind(), &st)
+	if n.count("start") != 1 || n.count("stop") != 0 || n.count("restart") != 0 {
+		t.Fatalf("expected one idempotent start inside the backoff window, got %v", n.calls)
+	}
+	delete(st.Detail, "needs_repair")
+	c.converge(t.Context(), n.Kind(), &st)
+	if n.count("start") != 1 {
+		t.Fatal("healthy NFQWS2 was started again")
+	}
+}
+
 func TestActionRecordsIntent(t *testing.T) {
 	u := &fakeEngine{kind: engine.KindUsque, running: true}
 	c, st := newTestController(t, u)

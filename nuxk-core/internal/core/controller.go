@@ -760,7 +760,8 @@ func (c *Controller) converge(ctx context.Context, k engine.Kind, st *EngineStat
 		return // switching or restarting WARP
 	}
 	key := "run:" + string(k)
-	if *st.WantRun == st.Running {
+	repair := k == engine.KindNfqws2 && *st.WantRun && st.Detail["needs_repair"] == "1"
+	if *st.WantRun == st.Running && !repair {
 		c.resetBackoff(key)
 		return
 	}

@@ -23,14 +23,19 @@ import (
 // nfqws2-keenetic does not speak this yet — the nuxk-nfqws2 fork adds an
 // `S51nfqws2 info --json` (candidate for upstream, Q6).
 type Exec struct {
-	Script string // e.g. /opt/etc/init.d/S51usque
+	Script  string        // e.g. /opt/etc/init.d/S51usque
+	Timeout time.Duration // zero uses the standard deadline
 }
 
 // run executes the script and returns stdout and stderr separately. On failure
 // the error carries the tail of the script's own output — "exit status 1" alone
 // is useless in the dashboard.
 func (e Exec) run(ctx context.Context, stdin string, args ...string) (string, string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	timeout := e.Timeout
+	if timeout == 0 {
+		timeout = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, e.Script, args...)
 	if stdin != "" {

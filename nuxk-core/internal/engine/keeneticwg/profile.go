@@ -80,6 +80,27 @@ func nativeAllowed(value string) (string, bool) {
 	return prefix.String(), true
 }
 
+// NDMS prints IPv6 allowed networks as an address followed by the prefix length.
+func nativeAllowedReadback(value string) (string, bool) {
+	if prefix, ok := nativeAllowed(value); ok {
+		return prefix, true
+	}
+	fields := strings.Fields(value)
+	if len(fields) == 2 {
+		return nativeAllowed(fields[0] + "/" + fields[1])
+	}
+	return "", false
+}
+
+func nativeAllowedArguments(cidr string) string {
+	prefix := netip.MustParsePrefix(cidr)
+	mask := strconv.Itoa(prefix.Bits())
+	if prefix.Addr().Is4() {
+		mask = net.IP(net.CIDRMask(prefix.Bits(), 32)).String()
+	}
+	return prefix.Addr().String() + " " + mask
+}
+
 var cpsValue = regexp.MustCompile(`^(<[A-Za-z0-9 :.,_+*/=-]+>)+$`)
 var ascArgument = regexp.MustCompile(`"[^"\\]*"|[^\s"]+`)
 var ascHeaderKey = regexp.MustCompile(`^"[A-Za-z0-9+/_=-]*"$|^[A-Za-z0-9+/_=-]+$`)
@@ -321,7 +342,7 @@ func (a *Adapter) readNativeProfileSnapshot(ctx context.Context, allowIncomplete
 				return result, errNativeSnapshot
 			}
 		case "allow-ips":
-			prefix, ok := nativeAllowed(value)
+			prefix, ok := nativeAllowedReadback(value)
 			if !ok || slices.Contains(result.allowed, prefix) {
 				return result, errNativeSnapshot
 			}
@@ -569,12 +590,12 @@ func (a *Adapter) changeNativeProfile(ctx context.Context, current, target nativ
 	}
 	for _, allowed := range current.allowed {
 		if !slices.Contains(target.allowed, allowed) {
-			commands = append(commands, peer+"no allow-ips "+allowed)
+			commands = append(commands, peer+"no allow-ips "+nativeAllowedArguments(allowed))
 		}
 	}
 	for _, allowed := range target.allowed {
 		if !slices.Contains(current.allowed, allowed) {
-			commands = append(commands, peer+"allow-ips "+allowed)
+			commands = append(commands, peer+"allow-ips "+nativeAllowedArguments(allowed))
 		}
 	}
 	if current.keepalive != target.keepalive {
