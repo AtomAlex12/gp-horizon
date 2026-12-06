@@ -1214,20 +1214,34 @@ mode_uninstall() {
         core_pid=$(cat "$R/opt/var/run/nuxk-core.pid" 2>/dev/null) || die "Не удалось прочитать PID Core; файлы сохранены"
         case "$core_pid" in '' | *[!0-9]* | 0 | 1) die "Некорректный PID Core; файлы сохранены" ;; esac
     fi
+    # Core allows active HTTP requests to drain after SIGTERM. S99 removes
+    # its pidfile immediately, so retain the PID and wait for actual exit.
+    core_stop_deadline=$(( $(date +%s) + CORE_STOP_WAIT ))
     "$R$P_INIT" stop >/dev/null 2>&1 || true
     stopped=""
-    for attempt in 1 2 3 4 5; do
+    while :; do
         state=$("$R$P_INIT" status 2>/dev/null) || break
         if printf '%s\n' "$state" | grep -Eq '^nuxk-core is (stopped|not running)([[:space:]]|$)'; then
             # S99 can remove its pidfile before SIGTERM has completed.
             if [ -z "$core_pid" ] || ! kill -0 "$core_pid" 2>/dev/null; then
-                stopped=1
-                break
+                core_pids=""
+                if have pidof; then
+                    core_pidof_rc=0
+                    core_pids=$(pidof nuxk-core 2>/dev/null) || core_pidof_rc=$?
+                    case "$core_pidof_rc" in 0 | 1) ;; *) break ;; esac
+                fi
+                # This also guards a second uninstall after an earlier
+                # stop already removed the pidfile but Core still drains.
+                if [ -z "$core_pids" ]; then
+                    stopped=1
+                    break
+                fi
             fi
         fi
-        [ "$attempt" = 5 ] || sleep 1
+        [ "$(date +%s)" -lt "$core_stop_deadline" ] || break
+        sleep 1
     done
-    [ -n "$stopped" ] || die "Core не остановлен: удаление прервано, файлы и настройки сохранены"
+    [ -n "$stopped" ] || die "Core не остановлен за $CORE_STOP_WAIT секунд: удаление прервано, файлы и настройки сохранены"
     # The installed Core owns the native cleanup contract. It validates
     # ownership and persists the resulting Keenetic config before we remove
     # its adapter or move the state needed to restore device permissions.
@@ -1319,6 +1333,8 @@ mkdir -p "$TMP" || die "не создать $TMP"
 UPDATING="" FAIL_STATE=""
 HEALTH_WAIT=90
 [ -n "$R" ] && HEALTH_WAIT=${NUXK_TEST_WAIT:-$HEALTH_WAIT} # tests don't wait out a dead agent
+CORE_STOP_WAIT=60
+[ -n "$R" ] && CORE_STOP_WAIT=${NUXK_TEST_STOP_WAIT:-$CORE_STOP_WAIT}
 
 # without the network: what's on the router
 case "$MODE" in

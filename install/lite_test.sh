@@ -65,7 +65,7 @@ EOF
 #!/bin/sh
 M="$NUXK_ROOT/opt/var/run/nuxk.running"
 case "$1" in
-restart | start) mkdir -p "$(dirname "$M")"; rm -f "$NUXK_ROOT/opt/var/run/core-health-ready"; touch "$M"; env | grep '^NUXK_' | grep -v -e '^NUXK_ROOT=' -e '^NUXK_TEST_WAIT=' | sort >"$M.env"; echo "Started nuxk-core" ;;
+restart | start) mkdir -p "$(dirname "$M")"; rm -f "$NUXK_ROOT/opt/var/run/core-health-ready"; touch "$M"; env | grep '^NUXK_' | grep -v -e '^NUXK_ROOT=' -e '^NUXK_TEST_WAIT=' -e '^NUXK_TEST_STOP_WAIT=' | sort >"$M.env"; echo "Started nuxk-core" ;;
 stop) [ ! -f "$NUXK_ROOT/stop-fails" ] || exit 1; rm -f "$M" "$NUXK_ROOT/opt/var/run/nuxk-core.pid" ;;
 status) [ -f "$M" ] && echo "nuxk-core is running" || echo "nuxk-core is stopped" ;;
 esac
@@ -170,6 +170,13 @@ case "\$2" in
 esac
 EOF
 printf '#!/bin/sh\necho "5: br0    inet 192.168.9.1/24 brd 192.168.9.255 scope global br0"\n' >"$BIN/ip"
+cat >"$BIN/pidof" <<EOF
+#!/bin/sh
+[ "\$1" = nuxk-core ] || exit 1
+p=\$(cat "$NUXK_ROOT/opt/var/run/core-observed.pid" 2>/dev/null) || exit 1
+kill -0 "\$p" 2>/dev/null || exit 1
+printf '%s\n' "\$p"
+EOF
 cat >"$BIN/lsmod" <<'EOF'
 #!/bin/sh
 for m in nfnetlink_queue xt_NFQUEUE xt_connbytes xt_multiport; do
@@ -234,6 +241,7 @@ export NUXK_BASE_URL=$(furl "$REL")
 export NO_COLOR=1
 export LD_LIBRARY_PATH="$ROOT/opt-lib" # as in an Entware shell: /opt/lib first
 export NUXK_TEST_WAIT=2 # dead-agent fixtures retain a short timeout
+export NUXK_TEST_STOP_WAIT=2 # persistent-process fixtures also fail promptly
 
 fail=0
 check() { # check DESC ACTUAL EXPECTED
@@ -288,11 +296,22 @@ lifecycle_regressions() {
     check "slow startup: new agent remains installed" "$("$(f /opt/usr/bin/nuxk-core)" -version)" "nuxk-core 0.4.0 abc123"
     check "slow startup: readiness returns before the timeout" "$(cat "$ROOT/health-clock")" "21"
     : >"$ROOT/offline-downloads"
-    if TEST_OFFLINE=1 $SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1; then
+    # S99 acknowledges SIGTERM and removes its pidfile before Core's HTTP
+    # drain completes. Exercise a legitimate exit beyond the old stop gate.
+    sleep 12 &
+    STUCK_PID=$!
+    printf '%s\n' "$STUCK_PID" >"$(f /opt/var/run/nuxk-core.pid)"
+    printf '%s\n' "$STUCK_PID" >"$(f /opt/var/run/core-observed.pid)"
+    if NUXK_TEST_STOP_WAIT= TEST_OFFLINE=1 $SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1; then
         check "offline uninstall succeeds with the installed Core" "removed" "removed"
     else
         check "offline uninstall succeeds with the installed Core" "failed" "removed"
     fi
+    check "offline uninstall waits for the draining Core process to exit" "$(! kill -0 "$STUCK_PID" 2>/dev/null && echo exited)" "exited"
+    kill "$STUCK_PID" 2>/dev/null || true
+    wait "$STUCK_PID" 2>/dev/null || true
+    STUCK_PID=""
+    rm -f "$(f /opt/var/run/core-observed.pid)"
     check "offline uninstall attempts no release downloads" "$(wc -l <"$ROOT/offline-downloads" | tr -d ' ')" "0"
     check "offline uninstall removes the agent" "$([ ! -e "$(f /opt/usr/bin/nuxk-core)" ] && echo gone)" "gone"
     check "offline uninstall retains its configuration" "$(has "$(f /opt/etc/nuxk.removed/nuxk.conf)" 'API_TOKEN')" "1"
@@ -338,23 +357,29 @@ check "the panel's address" "$(has "$ROOT/out" 'Панель   http://192.168.9.
 check "no temp left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
 check "first install: no agent to check the signature yet" "$(has "$ROOT/out" 'подпись релиза проверит уже установленный агент')" "1"
 check "first install: WARPSCOUT from the signed bundle" "$(scout_version)" "0.16.0"
+if [ "${LITE_TEST_LIFECYCLE_ONLY:-}" = 1 ]; then lifecycle_regressions; exit "$fail"; fi
 
 # S99 removes its pidfile after SIGTERM; status alone can report stopped
 # while the process still owns the native settings we are about to clean.
 sleep 60 &
 STUCK_PID=$!
 printf '%s\n' "$STUCK_PID" >"$(f /opt/var/run/nuxk-core.pid)"
+printf '%s\n' "$STUCK_PID" >"$(f /opt/var/run/core-observed.pid)"
 $SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1 &&
     check "uninstall refuses a live Core PID after the pidfile is removed" "exit 0" "exit 1"
 check "live Core PID is reported as an incomplete stop" "$(has "$ROOT/out" 'Core не остановлен')" "1"
 check "live Core PID retains the agent, command and configuration" "$([ -x "$(f /opt/usr/bin/nuxk-core)" ] && [ -x "$(f /opt/bin/nuxk)" ] && [ -f "$C" ] && echo kept)" "kept"
 check "live Core PID prevents native cleanup" "$([ ! -f "$ROOT/cleanup.log" ] && echo skipped)" "skipped"
+$SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1 &&
+    check "uninstall refuses an orphan Core after the pidfile is gone" "exit 0" "exit 1"
+check "orphan Core is still reported as running" "$(has "$ROOT/out" 'Core не остановлен')" "1"
+check "orphan Core retains the agent and configuration" "$([ -x "$(f /opt/usr/bin/nuxk-core)" ] && [ -f "$C" ] && echo kept)" "kept"
 kill "$STUCK_PID" 2>/dev/null || true
 wait "$STUCK_PID" 2>/dev/null || true
 STUCK_PID=""
+rm -f "$(f /opt/var/run/core-observed.pid)"
 [ ! -x "$(f /opt/etc/init.d/S99nuxk-core)" ] || "$(f /opt/etc/init.d/S99nuxk-core)" start >/dev/null
 if [ "${LITE_TEST_STOP_ONLY:-}" = 1 ]; then exit "$fail"; fi
-if [ "${LITE_TEST_LIFECYCLE_ONLY:-}" = 1 ]; then lifecycle_regressions; exit "$fail"; fi
 if [ "${LITE_TEST_USQUE_ONLY:-}" = 1 ]; then usque_retry_regressions; exit "$fail"; fi
 
 # 3. again: nothing to do — but a router set up before this installer gets
