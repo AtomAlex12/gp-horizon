@@ -17,10 +17,30 @@ else
 #!/bin/sh
 [ "$1" = -nfqws2-lock ] || exit 2
 shift
-export NUXK_NFQWS2_LOCKED=1
-exec 9>"$NUXK_ROOT/opt/var/run/nuxk-nfqws2.lock"
-flock -w 5 9 || exit 1
-exec sh "$@"
+# The minimal Entware test image already provides Python for the installer
+# fixtures. Use the same kernel lock without assuming util-linux is present.
+exec python3 -c '
+import fcntl
+import os
+import sys
+import time
+
+path = os.path.join(os.environ["NUXK_ROOT"], "opt/var/run/nuxk-nfqws2.lock")
+fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+deadline = time.monotonic() + 5
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.05)
+os.dup2(fd, 9)
+os.set_inheritable(9, True)
+os.environ["NUXK_NFQWS2_LOCKED"] = "1"
+os.execvp("sh", ["sh", *sys.argv[1:]])
+' "$@"
 EOF
     chmod +x "$ROOT/opt/usr/bin/nuxk-core"
 fi
