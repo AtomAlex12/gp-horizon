@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -146,7 +147,7 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 					addressSet = true
 				case strings.TrimSpace(prefix):
 					peerSet = true
-				case prefix + "allow-ips 0.0.0.0/0":
+				case prefix + "allow-ips 0.0.0.0 0.0.0.0":
 				case "interface Wireguard0 no ip global":
 					global = ""
 				case "interface Wireguard0 ip global 1":
@@ -184,6 +185,41 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 				t.Fatal("baseline not restored")
 			}
 		})
+	}
+}
+
+func TestNativeRestoreUsesFirmwareAllowedNetworkSyntax(t *testing.T) {
+	a := New("Wireguard2", "nwg2")
+	a.run = func(_ context.Context, line string) (string, error) {
+		if line != "show running-config" {
+			t.Fatalf("unexpected CLI read %q", line)
+		}
+		return "interface Wireguard2\n    ip address 192.0.2.11 255.255.255.255\n    wireguard peer " + peerKey +
+			"\n        endpoint 198.18.5.4:51500\n        allow-ips 192.0.2.0 255.255.255.0\n        allow-ips 2001:db8:1:: 48\n!\n", nil
+	}
+	baseline, err := a.readNativeProfile(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := baseline
+	current.allowed = []string{"198.51.100.0/24", "2001:db8:2::/48"}
+	prefix := "interface Wireguard2 wireguard peer " + peerKey + " "
+	want := []string{
+		prefix + "no allow-ips 198.51.100.0 255.255.255.0",
+		prefix + "no allow-ips 2001:db8:2:: 48",
+		prefix + "allow-ips 192.0.2.0 255.255.255.0",
+		prefix + "allow-ips 2001:db8:1:: 48",
+	}
+	var writes []string
+	a.writeProfileCommand = func(_ context.Context, line string) error {
+		writes = append(writes, line)
+		return nil
+	}
+	if err := a.changeNativeProfile(t.Context(), current, baseline); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(writes, want) {
+		t.Fatalf("restore commands = %q, want %q", writes, want)
 	}
 }
 

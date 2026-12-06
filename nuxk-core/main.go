@@ -62,8 +62,13 @@ func main() {
 		showVer = flag.Bool("version", false, "print version and exit")
 		logPath = flag.String("log", "", "log file, rotated in-process at 512 KiB (empty = stderr)")
 		verify  = flag.String("verify", "", "check FILE against FILE.sig, the GP Horizon release signature, and exit (1 = not signed by it)")
+		nfqLock = flag.Bool("nfqws2-lock", false, "run the NFQWS2 adapter under its lifecycle lock")
 	)
 	flag.Parse()
+	if *nfqLock {
+		fmt.Fprintln(os.Stderr, nfqws2.RunLocked(flag.Args()))
+		os.Exit(1)
+	}
 	if *showVer {
 		// One machine-readable line — nuxk-lite.sh parses it to decide
 		// whether the router's copy needs an upgrade.

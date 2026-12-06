@@ -9,12 +9,30 @@ ROOT=$(mktemp -d)
 trap 'kill "$SLEEPER" 2>/dev/null || true; rm -rf "$ROOT"' EXIT
 export NUXK_ROOT="$ROOT"
 
-mkdir -p "$ROOT/opt/etc/init.d" "$ROOT/opt/etc/nfqws2/lists" "$ROOT/opt/var/run"
-cat >"$ROOT/opt/etc/init.d/S51nfqws2" <<EOF
+mkdir -p "$ROOT/opt/etc/init.d" "$ROOT/opt/etc/nfqws2/lists" "$ROOT/opt/var/run" "$ROOT/opt/usr/bin" "$ROOT/bin"
+if [ -n "${NUXK_NFQWS2_TEST_CORE:-}" ]; then
+    ln -s "$NUXK_NFQWS2_TEST_CORE" "$ROOT/opt/usr/bin/nuxk-core"
+else
+    cat >"$ROOT/opt/usr/bin/nuxk-core" <<'EOF'
 #!/bin/sh
-echo "stock \$1" >>"$ROOT/stock.log"
+[ "$1" = -nfqws2-lock ] || exit 2
+shift
+export NUXK_NFQWS2_LOCKED=1
+exec 9>"$NUXK_ROOT/opt/var/run/nuxk-nfqws2.lock"
+flock -w 5 9 || exit 1
+exec sh "$@"
 EOF
-chmod +x "$ROOT/opt/etc/init.d/S51nfqws2"
+    chmod +x "$ROOT/opt/usr/bin/nuxk-core"
+fi
+cat >"$ROOT/bin/iptables" <<'EOF'
+#!/bin/sh
+if [ -f "$NUXK_ROOT/firewall" ]; then
+    printf '%s\n' '-A POSTROUTING -j nfqws_post' '-A nfqws_post -j NFQUEUE --queue-num 300 --queue-bypass'
+fi
+EOF
+chmod +x "$ROOT/bin/iptables"
+ln -s iptables "$ROOT/bin/ip6tables"
+export PATH="$ROOT/bin:$PATH"
 cat >"$ROOT/opt/etc/nfqws2/nfqws2.conf" <<'EOF'
 ISP_INTERFACE="eth3"
 NFQUEUE_NUM=300
@@ -39,9 +57,85 @@ check "items listed" "$(sh "$SHIM" info | grep -c '^item ')" "2"
 
 sleep 60 &
 SLEEPER=$!
-echo "$SLEEPER" >"$ROOT/opt/var/run/nfqws2.pid"
-check "running with live pid" "$(kv service.running)" "1"
+export SLEEPER
+
+# The queue belongs to the daemon child, whose PID differs from the port ID.
+PROC="$ROOT/proc"
+export PROC
+fixture="$ROOT/daemon"
+mkdir -p "$fixture/fd" "$PROC/net/netfilter"
+printf '%s\n' nfqws2 >"$fixture/comm"
+ln -s /opt/usr/bin/nfqws2 "$fixture/exe"
+printf '%s\000' /opt/usr/bin/nfqws2 --daemon --pidfile=/opt/var/run/nfqws2.pid --qnum=300 >"$fixture/cmdline"
+printf '%s (nfqws2) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 123\n' "$SLEEPER" >"$fixture/stat"
+ln -s 'socket:[12345]' "$fixture/fd/6"
+printf 'socket protocol port groups rmem wmem dump locks drops inode\n0 12 765 0 0 0 0 0 0 12345\n' >"$PROC/net/netlink"
+cat >"$ROOT/opt/etc/init.d/S51nfqws2" <<'EOF'
+#!/bin/sh
+root=$NUXK_ROOT
+pidfile="$root/opt/var/run/nfqws2.pid"
+table="$PROC/net/netfilter/nfnetlink_queue"
+echo "stock $1" >>"$root/stock.log"
+case "$1" in
+start)
+    [ ! -s "$table" ] || exit 1
+    ! grep -q 'lua-desync=broken' "$root/opt/etc/nfqws2/nfqws2.conf" || exit 1
+    conf="$root/opt/etc/nfqws2/nfqws2.conf"
+    if [ -f "$root/refuse-excluded" ] && grep -q '^POLICY_EXCLUDE=1' "$conf"; then exit 1; fi
+    cp -PR "$root/daemon" "$PROC/$SLEEPER"
+    printf '%s\n' "$SLEEPER" >"$pidfile"
+    printf '300 765 0 2 65531 0 0 0 1\n' >"$table"
+    if grep -Eq '^POLICY_NAME="(nuxk-nfqws2-scope|Horizon)"' "$conf"; then
+        printf 'POLICY_MARK="0xd/0x0fffffff"\n' >"$conf.run"
+    fi
+    if [ ! -e "$root/block-firewall" ]; then touch "$root/firewall"; fi
+    ;;
+stop)
+    [ "$(cat "$pidfile")" = "$SLEEPER" ] || exit 1
+    rm -rf "$PROC/$SLEEPER"
+    rm -f "$pidfile" "$root/firewall" "$root/opt/etc/nfqws2/nfqws2.conf.run"
+    if [ -e "$root/delay-release" ]; then
+        (sleep 1; : >"$table") </dev/null >/dev/null 2>&1 &
+    else
+        : >"$table"
+    fi
+    ;;
+reload) [ ! -e "$root/reload-fails" ] ;;
+firewall_iptables | firewall_ip6tables) touch "$root/firewall" ;;
+firewall_stop) rm -f "$root/firewall" ;;
+*) exit 1 ;;
+esac
+EOF
+chmod +x "$ROOT/opt/etc/init.d/S51nfqws2"
+check "first start" "$(sh "$SHIM" start && kv service.running)" "1"
 check "pid reported" "$(kv service.pid)" "$SLEEPER"
+check "rule and hook reported" "$(kv firewall.installed)" "1"
+rm -f "$ROOT/opt/var/run/nfqws2.pid"
+check "orphan owning the queue is reported" "$(kv service.pid)" "$SLEEPER"
+check "start adopts orphan without opening a second instance" "$(sh "$SHIM" start && cat "$ROOT/opt/var/run/nfqws2.pid")" "$SLEEPER"
+check "start is idempotent" "$(grep -c '^stock start$' "$ROOT/stock.log")" "1"
+rm -f "$ROOT/firewall" "$ROOT/opt/var/run/nfqws2.pid"
+mkdir "$PROC/987654"
+printf 'opkg\n' >"$PROC/987654/comm"
+printf '%s\000' /opt/bin/opkg upgrade nfqws2-keenetic >"$PROC/987654/cmdline"
+check "package upgrade marks the orphan for repair" "$(kv service.needs_repair)" "1"
+if sh "$SHIM" start 2>"$ROOT/err"; then check "upgrade defers Horizon start" 0 1; fi
+check "upgrade refusal names opkg" "$(grep -c 'opkg' "$ROOT/err")" "1"
+rm -rf "$PROC/987654"
+check "after update adopts the old process and restores rules" "$(sh "$SHIM" start && kv firewall.installed)" "1"
+check "package recovery still has a single process start" "$(grep -c '^stock start$' "$ROOT/stock.log")" "1"
+ln -sfn '/opt/usr/bin/nfqws2 (deleted)' "$PROC/$SLEEPER/exe"
+check "replaced binary requires recovery" "$(kv service.needs_repair)" "1"
+check "recovery starts the new binary" "$(sh "$SHIM" start && readlink "$PROC/$SLEEPER/exe")" "/opt/usr/bin/nfqws2"
+touch "$ROOT/delay-release"
+check "restart waits for the daemon socket to release" "$(sh "$SHIM" restart && kv service.running)" "1"
+rm -f "$ROOT/delay-release"
+printf '300 766 0 2 65531 0 0 0 1\n' >"$PROC/net/netfilter/nfnetlink_queue"
+old_calls=$(wc -l <"$ROOT/stock.log")
+if sh "$SHIM" restart 2>"$ROOT/err"; then check "foreign queue refuses restart" 0 1; fi
+check "foreign queue reports the Netlink port" "$(grep -c 'Netlink Port ID 766' "$ROOT/err")" "1"
+check "foreign queue does not call the package lifecycle" "$(wc -l <"$ROOT/stock.log")" "$old_calls"
+printf '300 765 0 2 65531 0 0 0 1\n' >"$PROC/net/netfilter/nfnetlink_queue"
 
 check "apply-desync output" "$(umask 077; printf 'x.com\ny.com\nz.com' | sh "$SHIM" apply-desync)" "applied 3"
 check "user.list replaced" "$(cat "$ROOT/opt/etc/nfqws2/lists/user.list" | tr '\n' ',')" "x.com,y.com,z.com,"
@@ -58,17 +152,7 @@ check "empty input clears endpoints" "$(kv lists.endpoints_count)" "0"
 # --- apply-strategies: NFQWS_ARGS_CUSTOM + nuxk-sN.list, restart, restore ---
 C="$ROOT/opt/etc/nfqws2/nfqws2.conf"
 L="$ROOT/opt/etc/nfqws2/lists"
-export NUXK_SETTLE=0
 echo 'NFQWS_ARGS_CUSTOM=""' >>"$C"
-# stock restart "fails" (no pidfile after it) when the conf holds a broken strategy
-cat >"$ROOT/opt/etc/init.d/S51nfqws2" <<EOF
-#!/bin/sh
-echo "stock \$1" >>"$ROOT/stock.log"
-if [ "\$1" = reload ] && [ -e "$ROOT/reload-fails" ]; then exit 1; fi
-if [ "\$1" = restart ]; then
-  if grep -q 'lua-desync=broken' "$C"; then rm -f "$ROOT/opt/var/run/nfqws2.pid"; else echo "$SLEEPER" >"$ROOT/opt/var/run/nfqws2.pid"; fi
-fi
-EOF
 good='--filter-tcp=443 --filter-l7=tls --hostlist=/opt/etc/nfqws2/lists/nuxk-s1.list --payload=tls_client_hello --lua-desync=multisplit:pos=1'
 spec="list nuxk-s1.list
 rutracker.org
@@ -81,7 +165,7 @@ check "strategy hostlist readable by daemon under a private umask" "$(mode "$L/n
 check "custom args written" "$(grep '^NFQWS_ARGS_CUSTOM=' "$C")" "NFQWS_ARGS_CUSTOM=\"$good\""
 check "untouched original kept" "$(grep -c '^NFQWS_ARGS_CUSTOM=""' "$C.nuxk-orig")" "1"
 check "other lines kept" "$(grep -c '^NFQUEUE_NUM=300' "$C")" "1"
-check "nfqws2 restarted" "$(tail -n 1 "$ROOT/stock.log")" "stock restart"
+check "nfqws2 restarted" "$(tail -n 2 "$ROOT/stock.log" | tr '\n' ',')" "stock stop,stock start,"
 check "same args: lists only" "$(printf '%s\n' "$spec" | sh "$SHIM" apply-strategies)" "lists updated"
 check "lists-only change reloads" "$(tail -n 1 "$ROOT/stock.log")" "stock reload"
 
@@ -199,6 +283,10 @@ mkdir "$ROOT/scope-bin"
 cat > "$ROOT/scope-bin/iptables" <<'EOF'
 #!/bin/sh
 case "$5" in
+    '')
+        [ ! -f "$SCOPE_TEST_ROOT/firewall" ] ||
+            printf '%s\n' '-A POSTROUTING -j nfqws_post' '-A nfqws_post -j NFQUEUE --queue-num 300 --queue-bypass'
+        ;;
     nfqws_post)
         if [ -f "$SCOPE_TEST_ROOT/rebuilding" ]; then
             rm "$SCOPE_TEST_ROOT/rebuilding"
@@ -227,17 +315,6 @@ EOF
 chmod +x "$ROOT/scope-bin/iptables"
 BEFORE_SCOPE_PATH="$PATH"
 export PATH="$ROOT/scope-bin:$PATH"
-cat > "$ROOT/opt/etc/init.d/S51nfqws2" <<EOF
-#!/bin/sh
-case "\$1" in
-    stop) rm -f "$ROOT/opt/var/run/nfqws2.pid" "$C.run" ;;
-    start)
-        if [ -f "$ROOT/refuse-excluded" ] && grep -q '^POLICY_EXCLUDE=1' "$C"; then exit 1; fi
-        echo "$SLEEPER" > "$ROOT/opt/var/run/nfqws2.pid"
-        if grep -Eq '^POLICY_NAME="(nuxk-nfqws2-scope|Horizon)"' "$C"; then echo 'POLICY_MARK="0xd/0x0fffffff"' > "$C.run"; fi
-        ;;
-esac
-EOF
 scope() { printf '%s\n%s\n' "$1" "${2:-}" | sh "$SHIM" apply-device-scope; }
 touch "$ROOT/foreign"
 if scope selected "$mac_a" >"$ROOT/out" 2>"$ROOT/err"; then
@@ -251,9 +328,20 @@ if scope selected "$mac_a" >"$ROOT/out" 2>"$ROOT/err"; then
 fi
 check "foreign global tunnel is reported" "$(grep -c 'один глобальный WAN' "$ROOT/err")" "1"
 rm "$ROOT/foreign-uplink"
+rm -f "$ROOT/opt/var/run/nfqws2.pid"
+touch "$ROOT/delay-release"
 check "apply selected device" "$(scope selected "$mac_a")" "applied"
+check "policy change stops the orphan and waits before starting" "$(tail -n 2 "$ROOT/stock.log" | tr '\n' ',')" "stock stop,stock start,"
+rm "$ROOT/delay-release"
 check "selected native binding" "$(cat "$ROOT/binding-$mac_a")" "PolicyNuxk"
 check "selected control client has no native binding" "$(test ! -f "$ROOT/binding-$mac_b" && echo yes)" "yes"
+printf '300 766 0 2 65531 0 0 0 1\n' >"$PROC/net/netfilter/nfnetlink_queue"
+if scope selected "$mac_b" >"$ROOT/out" 2>"$ROOT/err"; then
+    check "scope refuses a foreign queue" "exit 0" "exit 1"
+fi
+check "scope detects the foreign queue before moving devices" "$(grep -c 'Netlink Port ID 766' "$ROOT/err")" "1"
+check "scope preserves current membership on queue conflict" "$(cat "$ROOT/binding-$mac_a")" "PolicyNuxk"
+printf '300 765 0 2 65531 0 0 0 1\n' >"$PROC/net/netfilter/nfnetlink_queue"
 touch "$ROOT/deny-$mac_a"
 if scope all >"$ROOT/out" 2>"$ROOT/err"; then
     check "scope must not reset an externally denied client" "exit 0" "exit 1"
@@ -329,8 +417,25 @@ check "probe per site" "$probe_out" "check cert.test 0 40 cert|check ip.test 0 8
 check "probe canary without sites" "$(PATH="$ROOT/bin:$PATH" sh "$SHIM" probe </dev/null | grep '^check ')" "check browserleaks.com 0 2 connect"
 check "probe stamps ts" "$(PATH="$ROOT/bin:$PATH" sh "$SHIM" probe </dev/null | grep -c '^ts [0-9]')" "1"
 
-sh "$SHIM" restart >/dev/null
-check "lifecycle passes through" "$(tail -n 1 "$ROOT/stock.log")" "stock restart"
+touch "$ROOT/delay-release"
+sh "$SHIM" restart >/dev/null &
+first=$!
+sh "$SHIM" restart >/dev/null &
+second=$!
+wait "$first"
+wait "$second"
+check "parallel restarts stop and start in pairs" "$(tail -n 4 "$ROOT/stock.log" | tr '\n' ',')" "stock stop,stock start,stock stop,stock start,"
+rm -f "$ROOT/delay-release"
+sh "$SHIM" stop
+check "stop releases queue" "$(kv service.running)" "0"
+check "stop removes firewall hooks" "$(kv firewall.installed)" "0"
+touch "$ROOT/block-firewall"
+if sh "$SHIM" start 2>"$ROOT/err"; then check "incomplete firewall refuses start" 0 1; fi
+check "incomplete startup rolls back the process and queue" "$(kv service.running)" "0"
+check "firewall failure is reported" "$(grep -c 'правила очереди 300 не подтверждены' "$ROOT/err")" "1"
+rm -f "$ROOT/block-firewall"
+printf '1\n' >"$ROOT/opt/var/run/nfqws2.pid"
+check "start ignores a recycled PID" "$(sh "$SHIM" start && kv service.pid)" "$SLEEPER"
 
 rm "$ROOT/opt/etc/init.d/S51nfqws2"
 if sh "$SHIM" start 2>/dev/null; then check "missing stock fails" "exit 0" "exit 1"; else check "missing stock fails" "exit 1" "exit 1"; fi

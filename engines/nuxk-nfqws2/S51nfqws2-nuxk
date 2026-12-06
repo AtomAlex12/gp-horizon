@@ -4,10 +4,10 @@
 # nuxk-core drives engines through a flat "key value" contract (info / probe /
 # apply-*), which the stock /opt/etc/init.d/S51nfqws2 doesn't speak. Instead of
 # patching the package (and losing every `opkg upgrade`), this file sits next
-# to it: lifecycle calls pass straight through, the contract calls read and
-# write the package's own files. nuxk.conf points ENGINE_NFQWS2 here.
+# to it: the shim checks daemon ownership and queue state, while the package
+# still starts the binary and manages its firewall. ENGINE_NFQWS2 points here.
 #
-#   start|stop|restart|reload|status   → stock init script, unchanged
+#   start|stop|restart|reload|status     → checked package lifecycle
 #   info                                → state as flat "key value" lines
 #   probe < sites                       → do these sites load, and where each breaks
 #   apply-desync   < domains            → lists/user.list, then reload (SIGHUP)
@@ -22,7 +22,8 @@ STOCK="${NFQWS2_INIT:-$R/opt/etc/init.d/S51nfqws2}"
 CONF="$R/opt/etc/nfqws2/nfqws2.conf"
 LISTS="$R/opt/etc/nfqws2/lists"
 PIDFILE="$R/opt/var/run/nfqws2.pid"
-IPT_GROUP_POST="nfqws_post"
+PROC="$R/proc"
+QUEUE_TABLE="$PROC/net/netfilter/nfnetlink_queue"
 
 # conf_get KEY — value from nfqws2.conf.run (runtime, auto-detected WAN) or
 # nfqws2.conf, without sourcing either (they're shell, and not ours).
@@ -34,31 +35,254 @@ conf_get() {
     done
 }
 
-is_running() {
-    [ -f "$PIDFILE" ] || return 1
-    pid=$(cat "$PIDFILE" 2>/dev/null)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+pidfile() {
+    [ ! -L "$PIDFILE" ] || return 1
+    candidate=$(cat "$PIDFILE" 2>/dev/null) || return 1
+    case "$candidate" in '' | 0* | *[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$candidate"
 }
+
+process_start() {
+    sed -n 's/^.*) //p' "$PROC/$1/stat" 2>/dev/null | awk '$1 != "Z" && $20 ~ /^[0-9]+$/ {print $20}'
+}
+
+package_process() (
+    dir="$PROC/$1"
+    case "$(readlink "$dir/exe" 2>/dev/null)" in
+        /opt/usr/bin/nfqws2 | '/opt/usr/bin/nfqws2 (deleted)') ;;
+        *) return 1 ;;
+    esac
+    tr '\000' '\n' 2>/dev/null <"$dir/cmdline" | awk -v q="${2:-$queue}" '
+        NR == 1 {binary = ($0 == "/opt/usr/bin/nfqws2")}
+        $0 == "--daemon" {daemon = 1}
+        $0 == "--pidfile=/opt/var/run/nfqws2.pid" {pidfile = 1}
+        /^--qnum=/ {queue = ($0 == "--qnum=" q || (q == "*" && $0 ~ /^--qnum=[0-9]+$/))}
+        END {exit !(binary && daemon && pidfile && queue)}'
+)
+
+queue_port() {
+    # The proc entry appears when the nfnetlink_queue module is loaded.
+    [ -e "$QUEUE_TABLE" ] || return 0
+    awk -v q="$1" '$1 == q && $2 ~ /^[0-9]+$/ {print $2; exit}' "$QUEUE_TABLE"
+}
+
+owns_socket() (
+    package_process "$1" && [ -n "$2" ] || return 1
+    for fd in "$PROC/$1/fd/"*; do
+        [ "$(readlink "$fd" 2>/dev/null)" = "socket:[$2]" ] && return 0
+    done
+    return 1
+)
+
+verify_owner() {
+    ticks=$(process_start "$1")
+    [ -n "$ticks" ] && owns_socket "$1" "$inode" && [ "$(process_start "$1")" = "$ticks" ] || return 1
+    owner=$1 generation=$ticks
+}
+
+observe_service() {
+    owner=; generation=; port=; other_queue_pid=
+    queue=$(conf_get NFQUEUE_NUM)
+    case "$queue" in '' | *[!0-9]*) return 1 ;; esac
+    [ "${#queue}" -le 5 ] && [ "$queue" -le 65535 ] || return 1
+    port=$(queue_port "$queue") || return 1
+    saved=$(pidfile) || saved=
+    if [ -n "$saved" ] && package_process "$saved" '*' && ! package_process "$saved"; then
+        other_queue_pid=$saved
+    fi
+    if [ -z "$port" ]; then
+        # A concurrent stock start may have written a PID before binding.
+        if [ -n "$saved" ] && package_process "$saved"; then
+            owner=$saved
+            generation=$(process_start "$owner")
+        fi
+        return 0
+    fi
+
+    # nfnetlink_queue lists a Netlink port ID. Only the socket inode links it
+    # to the daemon child after fork, and the two numbers need not be equal.
+    inode=$(awk -v port="$port" '$2 == 12 && $3 == port && $10 ~ /^[1-9][0-9]*$/ {print $10; exit}' "$PROC/net/netlink" 2>/dev/null)
+    [ -n "$inode" ] || return 0
+    if [ -n "$saved" ] && verify_owner "$saved"; then return 0; fi
+    for comm in "$PROC/"[0-9]*/comm; do
+        read -r name 2>/dev/null <"$comm" || continue
+        [ "$name" = nfqws2 ] || continue
+        candidate=${comm%/comm}
+        if verify_owner "${candidate##*/}"; then return 0; fi
+    done
+    return 0
+}
+
+queue_conflict() {
+    state=отсутствует
+    if [ -n "$saved" ]; then state="указывает на PID $saved"; elif [ -e "$PIDFILE" ] || [ -L "$PIDFILE" ]; then state=некорректен; fi
+    die "NFQWS2: очередь $queue занята, Netlink Port ID $port, PID-файл $state. Владелец не подтверждён."
+}
+
+stock() { "$STOCK" "$@" 9>&-; }
+
+package_busy() {
+    for comm in "$PROC/"[0-9]*/comm; do
+        read -r name 2>/dev/null <"$comm" || continue
+        [ "$name" = opkg ] || continue
+        if tr '\000' '\n' 2>/dev/null <"${comm%/comm}/cmdline" | grep -Exq 'install|upgrade|remove|configure'; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+old_binary() {
+    [ "$(readlink "$PROC/$owner/exe" 2>/dev/null)" = '/opt/usr/bin/nfqws2 (deleted)' ]
+}
+
+pidfile_restore() {
+    [ -n "$generation" ] && [ "$(process_start "$owner")" = "$generation" ] && package_process "$owner" || return 1
+    [ -z "$port" ] || { [ "$(queue_port "$queue")" = "$port" ] && owns_socket "$owner" "$inode"; } || return 1
+    [ ! -L "$PIDFILE" ] || return 1
+    [ "$(pidfile)" != "$owner" ] || return 0
+    tmp=$(mktemp "$PIDFILE.nuxk.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$owner" >"$tmp" || ! mv -f "$tmp" "$PIDFILE"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
+
+firewall_family() {
+    rules=$("$1" -w -t mangle -S 2>/dev/null) || return 1
+    printf '%s\n' "$rules" | awk -v q="$queue" '
+        $1 == "-A" && ($2 == "INPUT" || $2 == "PREROUTING" || $2 == "FORWARD" || $2 == "POSTROUTING") {
+            for (i = 3; i < NF; i++) if ($i == "-j") hooks[$(i+1)] = 1
+        }
+        $1 == "-A" && ($2 == "nfqws_pre" || $2 == "nfqws_post") {
+            target = ""; queue = ""
+            for (i = 3; i < NF; i++) {
+                if ($i == "-j") target = $(i+1)
+                if ($i == "--queue-num") queue = $(i+1)
+            }
+            if (target == "NFQUEUE" && queue == q) queues[$2] = 1
+        }
+        END {exit !((hooks["nfqws_pre"] && queues["nfqws_pre"]) || (hooks["nfqws_post"] && queues["nfqws_post"]))}'
+}
+
+ipv6_enabled() {
+    case "$(conf_get IPV6_ENABLED)" in '' | 0) return 1 ;; esac
+}
+
+firewall_ready() {
+    firewall_family iptables && { ! ipv6_enabled || firewall_family ip6tables; }
+}
+
+wait_firewall() {
+    firewall_ready || { sleep 1; firewall_ready; } || { sleep 1; firewall_ready; }
+}
+
+start_engine() {
+    if package_busy; then die "NFQWS2: дождитесь окончания операции opkg"; fi
+    observe_service || die "NFQWS2: не удалось проверить очередь NFQUEUE"
+    [ -z "$other_queue_pid" ] || die "NFQWS2: PID-файл принадлежит процессу $other_queue_pid, запущенному на другой очереди"
+    started_here=0
+    if [ -z "$port" ] && [ -n "$owner" ]; then
+        sleep 1
+        observe_service || die "NFQWS2: не удалось проверить очередь NFQUEUE"
+        [ -n "$port" ] || [ -z "$owner" ] || die "NFQWS2: процесс $owner ещё не зарегистрировал очередь $queue"
+    fi
+    if [ -n "$port" ] && [ -n "$owner" ] && old_binary; then
+        stop_engine || return 1
+        observe_service || die "NFQWS2: не удалось проверить очередь после остановки прежней версии"
+        [ -z "$owner" ] || die "NFQWS2: другой процесс запустился во время обновления"
+        if [ -n "$port" ]; then queue_conflict; fi
+        if package_busy; then die "NFQWS2: дождитесь окончания операции opkg"; fi
+    fi
+    if [ -n "$port" ]; then
+        [ -n "$owner" ] || queue_conflict
+        pidfile_restore || die "NFQWS2: не удалось подтвердить или восстановить PID-файл процесса $owner"
+        if ! firewall_family iptables; then
+            stock firewall_iptables || die "NFQWS2: не удалось восстановить правила IPv4"
+        fi
+        if ipv6_enabled && ! firewall_family ip6tables; then
+            stock firewall_ip6tables || die "NFQWS2: не удалось восстановить правила IPv6"
+        fi
+    else
+        [ ! -L "$PIDFILE" ] && rm -f "$PIDFILE" || die "NFQWS2: не удалось удалить устаревший PID-файл"
+        if ! stock start 1>&2; then
+            observe_service || die "NFQWS2: запуск не удался, очередь недоступна для проверки"
+            if [ -n "$port" ] && [ -z "$owner" ]; then queue_conflict; fi
+            die "NFQWS2: штатный пакет не запустил очередь $queue"
+        fi
+        started_here=1
+    fi
+    observe_service || die "NFQWS2: не удалось проверить запущенный экземпляр"
+    [ -n "$port" ] && [ -n "$owner" ] || die "NFQWS2: после запуска владелец очереди $queue не подтверждён"
+    if ! wait_firewall; then
+        if [ "$started_here" = 1 ]; then stop_engine || die "NFQWS2: правила очереди $queue не подтверждены, остановка не завершилась"; fi
+        die "NFQWS2: правила очереди $queue не подтверждены после запуска"
+    fi
+}
+
+stop_engine() {
+    observe_service || die "NFQWS2: не удалось проверить очередь NFQUEUE"
+    [ -z "$other_queue_pid" ] || die "NFQWS2: PID-файл принадлежит процессу $other_queue_pid, запущенному на другой очереди"
+    if [ -z "$owner" ]; then
+        [ -z "$port" ] || queue_conflict
+        [ ! -L "$PIDFILE" ] && rm -f "$PIDFILE" || die "NFQWS2: не удалось удалить устаревший PID-файл"
+        if firewall_family iptables || firewall_family ip6tables; then stock firewall_stop || return 1; fi
+        return 0
+    fi
+    pidfile_restore || die "NFQWS2: процесс $owner изменился перед остановкой"
+    stopped_pid=$owner stopped_generation=$generation stopped_queue=$queue
+    stock stop || return 1
+    for attempt in 1 2 3 4 5; do
+        remaining_port=$(queue_port "$stopped_queue") || return 1
+        if [ "$(process_start "$stopped_pid")" != "$stopped_generation" ] && [ -z "$remaining_port" ]; then
+            if [ "$(pidfile)" = "$stopped_pid" ]; then rm -f "$PIDFILE" || return 1; fi
+            return 0
+        fi
+        sleep 1
+    done
+    echo "NFQWS2: очередь $stopped_queue не освободилась после остановки PID $stopped_pid${remaining_port:+, Netlink Port ID $remaining_port}" >&2
+    return 1
+}
+
+reload_engine() {
+    observe_service || return 1
+    [ -z "$other_queue_pid" ] || die "NFQWS2: PID-файл принадлежит процессу $other_queue_pid, запущенному на другой очереди"
+    [ -n "$port" ] || return 0
+    [ -n "$owner" ] || queue_conflict
+    pidfile_restore || return 1
+    if grep -Eq '^[[:space:]]*reload\)' "$STOCK"; then
+        stock reload
+    else
+        # Some package versions omit reload in the init script. The daemon
+        # itself reloads hostlists on SIGHUP.
+        kill -HUP "$owner"
+    fi
+}
+
+restart_engine() { stop_engine && start_engine; }
 
 count() { grep -c . "$1" 2>/dev/null || echo 0; }
 
 info() {
-    running=0; pid=""; uptime=0
-    if is_running; then
+    running=0; pid=""; uptime=0; fw=0; repair=0
+    if observe_service && [ -n "$port" ] && [ -n "$owner" ]; then
         running=1
-        pid=$(cat "$PIDFILE")
-        started=$(stat -c %Y "$PIDFILE" 2>/dev/null || echo 0)
+        pid=$owner
+        started=0
+        if [ "$(pidfile)" = "$owner" ]; then started=$(stat -c %Y "$PIDFILE" 2>/dev/null || echo 0); fi
         now=$(date +%s)
         [ "$started" -gt 0 ] && [ "$now" -ge "$started" ] && uptime=$((now - started))
+        firewall_ready && fw=1
+        if [ "$fw" = 0 ] || [ "$saved" != "$owner" ] || old_binary; then repair=1; fi
     fi
-    fw=0
-    iptables -w -t mangle -S "$IPT_GROUP_POST" >/dev/null 2>&1 && fw=1
     ver=$(opkg list-installed nfqws2-keenetic 2>/dev/null | awk '{print $3}')
 
     echo "name NFQWS2"
     echo "service.running $running"
     echo "service.pid $pid"
     echo "service.uptime_s $uptime"
+    echo "service.needs_repair $repair"
+    echo "service.queue_port_id $port"
     echo "version.pkg ${ver:-unknown}"
     echo "config.iface $(conf_get ISP_INTERFACE)"
     echo "config.nfqueue_num $(conf_get NFQUEUE_NUM)"
@@ -332,6 +556,7 @@ scope_confirm_engine() {
 apply_device_scope() (
     local mode id original stage settings policies profile iface routes6 mark was_running=0 created=0
     local wanted_name="$SCOPE_NAME" profile_name renamed=0 changed=0 saved=0 deleted=0
+    local attempted_start=0
     [ "${2:-}" != horizon ] || wanted_name="$HORIZON_SCOPE_NAME"
     IFS= read -r mode
     case "$mode" in all|selected|excluded) ;; *) die "Недопустимый режим устройств NFQWS2" ;; esac
@@ -472,13 +697,16 @@ EOF
     else
         cp "$stage/new" "$stage/add" || die "Не удалось подготовить назначения Keenetic"
     fi
-    if is_running; then
+    observe_service || die "NFQWS2: не удалось проверить очередь перед сменой политики"
+    [ -z "$other_queue_pid" ] || die "NFQWS2: PID-файл принадлежит процессу $other_queue_pid, запущенному на другой очереди"
+    if [ -n "$port" ] && [ -z "$owner" ]; then queue_conflict; fi
+    if [ -n "$owner" ]; then
         was_running=1
-        "$STOCK" stop >/dev/null 2>&1 || die "Не удалось остановить NFQWS2 перед сменой политики"
+        (stop_engine) || die "Не удалось остановить NFQWS2 перед сменой политики"
     fi
     rollback_scope() {
         local restore_failed=0
-        if is_running; then "$STOCK" stop >/dev/null 2>&1 || restore_failed=1; fi
+        if [ "$attempted_start" = 1 ]; then (stop_engine) || restore_failed=1; fi
         if [ "$deleted" = 1 ]; then
             iface=$(printf '%s\n' "$profile" | awk '$1=="permit" && $2=="global" && NF==3 { print $3 }')
             scope_cli "ip policy $SCOPE_ID" >/dev/null &&
@@ -498,7 +726,7 @@ EOF
             scope_cli 'system configuration save' >/dev/null || restore_failed=1
         fi
         if [ "$restore_failed" = 0 ] && [ "$was_running" = 1 ]; then
-            "$STOCK" start >/dev/null 2>&1 && is_running || restore_failed=1
+            (start_engine) || restore_failed=1
         fi
         [ "$restore_failed" = 0 ] || die "Не удалось восстановить NFQWS2. Проверьте конфигурацию роутера"
         die "Область NFQWS2 не применена${1:+: $1}. Прежняя конфигурация восстановлена"
@@ -523,7 +751,8 @@ EOF
     cmp -s "$stage/applied" "$stage/expected" || rollback_scope "назначения в Keenetic не совпали со списком"
     mv "$stage/next" "$CONF" || rollback_scope
     if [ "$was_running" = 1 ]; then
-        "$STOCK" start >/dev/null 2>&1 && is_running || rollback_scope "NFQWS2 не запустился с новой политикой"
+        attempted_start=1
+        (start_engine) || rollback_scope "NFQWS2 не запустился с новой политикой"
         if [ "$mode" != all ]; then
             scope_confirm_engine "$mode" || rollback_scope "правила NFQWS2 не подтвердили выбранную политику"
         fi
@@ -607,6 +836,13 @@ restore_lists() {
 # (there's no set -e here): a full flash or a failed reload puts everything
 # back and says so — never "applied" over the old config.
 apply_strategies() {
+    observe_service || die "NFQWS2: не удалось проверить очередь NFQUEUE"
+    [ -z "$other_queue_pid" ] || die "NFQWS2: PID-файл принадлежит процессу $other_queue_pid, запущенному на другой очереди"
+    prior_running=0
+    if [ -n "$port" ]; then
+        [ -n "$owner" ] || queue_conflict
+        prior_running=1
+    fi
     MARK="$R/opt/etc/nfqws2/.nuxk-custom"
     STAGE="$LISTS/.nuxk-stage"
     OLD="$LISTS/.nuxk-old"
@@ -649,7 +885,7 @@ apply_strategies() {
     }
     if [ "$new" = "$cur_before" ]; then
         # the old lists stay until nfqws2 has re-read the new ones
-        if is_running && ! "$STOCK" reload >/dev/null 2>&1; then
+        if [ "$prior_running" = 1 ] && ! (reload_engine); then
             restore_lists
             die "nfqws2 не перечитал списки — вернул прежние"
         fi
@@ -683,18 +919,28 @@ apply_strategies() {
         die "не записалась отметка $MARK (место на флеше?) — вернул прежний $CONF"
     }
 
-    "$STOCK" restart >/dev/null 2>&1 || true
-    sleep "${NUXK_SETTLE:-2}"
-    if ! is_running; then
-        cp -p "$CONF.nuxk-bak" "$CONF"
-        printf '%s\n' "$prev" >"$MARK"
+    if ! (restart_engine); then
         restore_lists
-        "$STOCK" restart >/dev/null 2>&1 || true
+        cp -p "$CONF.nuxk-bak" "$CONF" && printf '%s\n' "$prev" >"$MARK" ||
+            die "NFQWS2: не удалось восстановить прежний $CONF"
+        if [ "$prior_running" = 1 ] && ! (start_engine); then
+            die "NFQWS2: вернул прежний $CONF, но не удалось восстановить работу движка"
+        fi
         die "nfqws2 не запустился с новой стратегией — вернул прежний $CONF"
     fi
     rm -rf "$OLD"
     echo "applied"
 }
+
+case "$1" in
+start | stop | restart | reload | apply-strategies | apply-desync | apply-endpoints | apply-device-scope | apply-horizon-scope | adopt-horizon-scope)
+    [ -x "$STOCK" ] || die "не найден штатный сценарий nfqws2-keenetic: $STOCK"
+    if [ "${NUXK_NFQWS2_LOCKED:-}" != 1 ] || [ ! -e "/proc/$$/fd/9" ]; then
+        exec "$R/opt/usr/bin/nuxk-core" -nfqws2-lock "$0" "$@"
+    fi
+    if package_busy; then die "NFQWS2: дождитесь окончания операции opkg"; fi
+    ;;
+esac
 
 case "$1" in
 info) info ;;
@@ -709,15 +955,28 @@ check-native-horizon-scope) apply_device_scope check horizon adopt ;;
 read-horizon-scope) read_horizon_scope ;;
 read-horizon-selection) read_horizon_scope selected ;;
 apply-desync)
+    observe_service || die "NFQWS2: не удалось проверить очередь NFQUEUE"
+    [ -z "$other_queue_pid" ] || die "NFQWS2: PID-файл принадлежит процессу $other_queue_pid, запущенному на другой очереди"
+    if [ -n "$port" ] && [ -z "$owner" ]; then queue_conflict; fi
     apply_list user.list || exit 1
-    # SIGHUP re-reads the lists without dropping the queue
-    is_running && "$STOCK" reload >/dev/null 2>&1
-    exit 0
+    reload_engine
     ;;
 apply-endpoints) apply_list endpoints.list ;;
-start | stop | restart | reload | status)
-    [ -x "$STOCK" ] || { echo "stock nfqws2-keenetic init script not found: $STOCK" >&2; exit 1; }
-    exec "$STOCK" "$@"
+start) start_engine ;;
+stop) stop_engine ;;
+restart) restart_engine ;;
+reload) reload_engine ;;
+status)
+    observe_service || die "NFQWS2: не удалось проверить очередь NFQUEUE"
+    if [ -z "$port" ] && [ -n "$owner" ]; then
+        echo "NFQWS2 запущен (PID $owner), очередь $queue ещё не зарегистрирована"
+    elif [ -z "$port" ]; then
+        echo "NFQWS2 остановлен (очередь $queue свободна)"
+    elif [ -n "$owner" ]; then
+        echo "NFQWS2 запущен (PID $owner, очередь $queue, Netlink Port ID $port)"
+    else
+        queue_conflict
+    fi
     ;;
 *)
     echo "usage: $0 {start|stop|restart|reload|status|info|probe|apply-desync|apply-endpoints|apply-strategies}" >&2

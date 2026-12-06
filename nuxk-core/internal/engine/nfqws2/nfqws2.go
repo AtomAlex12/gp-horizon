@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"nuxk.dev/horizon/core/internal/engine"
 )
@@ -36,7 +37,7 @@ type Adapter struct {
 
 // New returns an nfqws2 adapter driving the given S51nfqws2 script path.
 func New(script string) *Adapter {
-	return &Adapter{x: engine.Exec{Script: script}}
+	return &Adapter{x: engine.Exec{Script: script, Timeout: 35 * time.Second}}
 }
 
 func (a *Adapter) Kind() engine.Kind { return engine.KindNfqws2 }
@@ -74,6 +75,8 @@ func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 		Routes:    desync + endpoints,
 		Detail: map[string]string{
 			"nfqueue_num":     kv["config.nfqueue_num"],
+			"nfqueue_port_id": kv["service.queue_port_id"],
+			"needs_repair":    kv["service.needs_repair"],
 			"firewall":        kv["firewall.installed"],
 			"desync_count":    kv["lists.desync_count"],
 			"endpoints_count": kv["lists.endpoints_count"],
