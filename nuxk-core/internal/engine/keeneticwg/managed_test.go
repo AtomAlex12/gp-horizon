@@ -2,6 +2,7 @@ package keeneticwg
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -80,7 +81,9 @@ func TestManagedSelectsFreeAndReopensOwned(t *testing.T) {
 func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 	for _, failure := range []string{
 		"", "create rejected", "create response lost", "foreign after create", "mark rejected", "mark response lost",
-		"mark ignored", "import response", "global clear rejected", "global clear ignored", "delete response", "wrong public key",
+		"mark ignored", "import response", "global priority rejected", "global priority ignored", "delete response", "wrong public key",
+		"WAN missing", "WAN tied", "tunnel as WAN", "WAN lost during import",
+		"initial priority rejected", "initial priority ignored",
 		"foreign", "owner changed", "marker cleared",
 	} {
 		t.Run(failure, func(t *testing.T) {
@@ -90,6 +93,20 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 				"OpkgTun0":   {Type: "OpkgTun"},
 				"Wireguard0": {Type: "Wireguard", Description: "Personal"},
 			}
+			wanJSON := `{"type":"GigabitEthernet","global":true,"defaultgw":true,"priority":700,"connected":"yes"}`
+			switch failure {
+			case "WAN missing":
+				wanJSON = strings.Replace(wanJSON, `"defaultgw":true`, `"defaultgw":false`, 1)
+			case "WAN tied":
+				wanJSON = strings.Replace(wanJSON, `"priority":700`, `"priority":1`, 1)
+			case "tunnel as WAN":
+				wanJSON = strings.Replace(wanJSON, `"type":"GigabitEthernet"`, `"type":"OpkgTun"`, 1)
+			}
+			var wan nativeInterface
+			if err := json.Unmarshal([]byte(wanJSON), &wan); err != nil {
+				t.Fatal(err)
+			}
+			inventory["GigabitEthernet1"] = wan
 			read := func(context.Context) (map[string]nativeInterface, error) { return inventory, nil }
 			a, err := newManaged(ctx, "", read, supportedFirmware)
 			if err != nil {
@@ -110,6 +127,9 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 					if !managedWireguard(inventory["Wireguard1"]) {
 						t.Fatal("import started before the ownership marker appeared in inventory")
 					}
+					if global != "    ip global 1" {
+						t.Error("import started before confirming a lower priority than WAN")
+					}
 					readImportedTestProfile(t, ctx, importURL, []byte(provisionProfile))
 					if !strings.HasSuffix(importURL, "/"+managedDescription+".conf") {
 						return "", errors.New("firmware would replace the ownership marker with the profile filename")
@@ -123,6 +143,9 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 					allowed = "        allow-ips 0.0.0.0 0.0.0.0"
 					keepalive = "        keepalive-interval 25"
 					global = "    ip global 1000"
+					if failure == "WAN lost during import" {
+						delete(inventory, "GigabitEthernet1")
+					}
 					if failure == "import response" {
 						return "", errors.New("response included " + privateKey)
 					}
@@ -190,17 +213,18 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 						return errors.New("response lost")
 					}
 				case prefix + "ip global 1":
-					global = "    ip global 1"
+					if !managedWireguard(inventory["Wireguard1"]) {
+						t.Fatal("changed the global setting before verifying the managed interface")
+					}
+					initial := actualKey == ""
+					if initial && failure == "initial priority rejected" || !initial && failure == "global priority rejected" {
+						return errors.New("global priority setting rejected")
+					}
+					if !(initial && failure == "initial priority ignored" || !initial && failure == "global priority ignored") {
+						global = "    ip global 1"
+					}
 				case prefix + "no ip global":
-					if actualKey != privateKey || !managedWireguard(inventory["Wireguard1"]) {
-						t.Fatal("changed the global setting before verifying the imported managed interface")
-					}
-					if failure == "global clear rejected" {
-						return errors.New("clearing global setting rejected")
-					}
-					if failure != "global clear ignored" {
-						global = ""
-					}
+					global = ""
 				case "no interface Wireguard1":
 					delete(inventory, "Wireguard1")
 					if failure == "delete response" {
@@ -229,11 +253,15 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 			if !wantStageErr && (!a.ProfileConfigured() || a.ProfileID() != "picked" || endpoint == "" || actualKey != privateKey) {
 				t.Fatal("saved profile is not installed")
 			}
-			if !wantStageErr && global != "" {
-				t.Fatal("new WireGuard is configured as an internet connection before start")
+			if !wantStageErr && global != "    ip global 1" {
+				t.Fatal("new WireGuard must be internet-capable with a lower priority than WAN")
 			}
-			if (failure == "global clear rejected" || failure == "global clear ignored") && (a.ProfileConfigured() || a.ProfileID() != "" || a.Start(ctx) == nil) {
-				t.Fatal("WireGuard became usable before confirmation that internet access was disabled")
+			if (failure == "WAN missing" || failure == "WAN tied" || failure == "tunnel as WAN") && len(writes) != 0 {
+				t.Fatalf("unsafe WAN priority wrote %d router settings", len(writes))
+			}
+			if (failure == "global priority rejected" || failure == "global priority ignored" || failure == "WAN lost during import") &&
+				(a.ProfileConfigured() || a.ProfileID() != "" || a.Start(ctx) == nil) {
+				t.Fatal("WireGuard became usable without a confirmed lower priority than WAN")
 			}
 			if failure == "owner changed" {
 				inventory["Wireguard1"] = nativeInterface{Type: "Wireguard", Description: "Another"}
