@@ -26,8 +26,15 @@ EOF
 fi
 cat >"$ROOT/bin/iptables" <<'EOF'
 #!/bin/sh
+if [ -f "$NUXK_ROOT/foreign-rules" ]; then
+    printf '%s\n' '-A POSTROUTING -j nfqws_post' '-A nfqws_post -j NFQUEUE --queue-num 400 --queue-bypass'
+    exit 0
+fi
 if [ -f "$NUXK_ROOT/firewall" ]; then
     printf '%s\n' '-A POSTROUTING -j nfqws_post' '-A nfqws_post -j NFQUEUE --queue-num 300 --queue-bypass'
+    if [ ! -f "$NUXK_ROOT/missing-incoming" ]; then
+        printf '%s\n' '-A INPUT -j nfqws_pre' '-A FORWARD -j nfqws_pre' '-A nfqws_pre -j NFQUEUE --queue-num 300 --queue-bypass'
+    fi
 fi
 EOF
 chmod +x "$ROOT/bin/iptables"
@@ -78,6 +85,14 @@ table="$PROC/net/netfilter/nfnetlink_queue"
 echo "stock $1" >>"$root/stock.log"
 case "$1" in
 start)
+    if [ -e "$root/pause-stock" ]; then
+        touch "$root/stock-entered"
+        attempts=0
+        until [ -e "$root/release-stock" ] || [ "$attempts" -ge 60 ]; do
+            attempts=$((attempts + 1))
+            sleep 0.1
+        done
+    fi
     [ ! -s "$table" ] || exit 1
     ! grep -q 'lua-desync=broken' "$root/opt/etc/nfqws2/nfqws2.conf" || exit 1
     conf="$root/opt/etc/nfqws2/nfqws2.conf"
@@ -101,7 +116,7 @@ stop)
     fi
     ;;
 reload) [ ! -e "$root/reload-fails" ] ;;
-firewall_iptables | firewall_ip6tables) touch "$root/firewall" ;;
+firewall_iptables | firewall_ip6tables) touch "$root/firewall"; rm -f "$root/missing-incoming" ;;
 firewall_stop) rm -f "$root/firewall" ;;
 *) exit 1 ;;
 esac
@@ -110,10 +125,19 @@ chmod +x "$ROOT/opt/etc/init.d/S51nfqws2"
 check "first start" "$(sh "$SHIM" start && kv service.running)" "1"
 check "pid reported" "$(kv service.pid)" "$SLEEPER"
 check "rule and hook reported" "$(kv firewall.installed)" "1"
+touch "$ROOT/missing-incoming"
+check "partial firewall is marked for repair" "$(kv service.needs_repair)" "1"
+check "start restores incoming rules" "$(sh "$SHIM" start && kv firewall.installed)" "1"
+check "partial firewall repair keeps the daemon" "$(tail -n 1 "$ROOT/stock.log")" "stock firewall_iptables"
 rm -f "$ROOT/opt/var/run/nfqws2.pid"
 check "orphan owning the queue is reported" "$(kv service.pid)" "$SLEEPER"
 check "start adopts orphan without opening a second instance" "$(sh "$SHIM" start && cat "$ROOT/opt/var/run/nfqws2.pid")" "$SLEEPER"
 check "start is idempotent" "$(grep -c '^stock start$' "$ROOT/stock.log")" "1"
+printf '300 -4097 0 2 65531 0 0 0 1\n' >"$PROC/net/netfilter/nfnetlink_queue"
+printf '0 12 4294963199 0 0 0 0 0 0 12345\n' >"$PROC/net/netlink"
+check "signed old-kernel port resolves to the same daemon" "$(kv service.pid)" "$SLEEPER"
+printf '300 765 0 2 65531 0 0 0 1\n' >"$PROC/net/netfilter/nfnetlink_queue"
+printf '0 12 765 0 0 0 0 0 0 12345\n' >"$PROC/net/netlink"
 rm -f "$ROOT/firewall" "$ROOT/opt/var/run/nfqws2.pid"
 mkdir "$PROC/987654"
 printf 'opkg\n' >"$PROC/987654/comm"
@@ -284,8 +308,9 @@ cat > "$ROOT/scope-bin/iptables" <<'EOF'
 #!/bin/sh
 case "$5" in
     '')
-        [ ! -f "$SCOPE_TEST_ROOT/firewall" ] ||
-            printf '%s\n' '-A POSTROUTING -j nfqws_post' '-A nfqws_post -j NFQUEUE --queue-num 300 --queue-bypass'
+        [ ! -f "$SCOPE_TEST_ROOT/firewall" ] || printf '%s\n' \
+            '-A POSTROUTING -j nfqws_post' '-A nfqws_post -j NFQUEUE --queue-num 300 --queue-bypass' \
+            '-A INPUT -j nfqws_pre' '-A FORWARD -j nfqws_pre' '-A nfqws_pre -j NFQUEUE --queue-num 300 --queue-bypass'
         ;;
     nfqws_post)
         if [ -f "$SCOPE_TEST_ROOT/rebuilding" ]; then
@@ -429,13 +454,46 @@ rm -f "$ROOT/delay-release"
 sh "$SHIM" stop
 check "stop releases queue" "$(kv service.running)" "0"
 check "stop removes firewall hooks" "$(kv firewall.installed)" "0"
+touch "$ROOT/firewall" "$ROOT/missing-incoming"
+sh "$SHIM" stop
+check "stop cleans partial stock rules without a daemon" "$(tail -n 1 "$ROOT/stock.log")" "stock firewall_stop"
+rm -f "$ROOT/missing-incoming"
 touch "$ROOT/block-firewall"
 if sh "$SHIM" start 2>"$ROOT/err"; then check "incomplete firewall refuses start" 0 1; fi
 check "incomplete startup rolls back the process and queue" "$(kv service.running)" "0"
 check "firewall failure is reported" "$(grep -c 'правила очереди 300 не подтверждены' "$ROOT/err")" "1"
 rm -f "$ROOT/block-firewall"
+starts=$(grep -c '^stock start$' "$ROOT/stock.log")
+touch "$ROOT/pause-stock"
+sh "$SHIM" start >"$ROOT/paused.log" 2>&1 &
+paused=$!
+for i in 1 2 3 4 5; do
+    [ ! -e "$ROOT/stock-entered" ] || break
+    sleep 1
+done
+[ -e "$ROOT/stock-entered" ]
+kill -KILL "$paused"
+wait "$paused" 2>/dev/null || true
+sh "$SHIM" start >"$ROOT/followup.log" 2>&1 &
+followup=$!
+sleep 1
+check "cancelled start holds the lock until the stock command exits" "$(grep -c '^stock start$' "$ROOT/stock.log")" "$((starts + 1))"
+touch "$ROOT/release-stock"
+if wait "$followup"; then check "concurrent start adopts the completed daemon" "$(kv service.running)" "1"; else check "concurrent start adopts the completed daemon" 0 1; fi
+rm -f "$ROOT/pause-stock" "$ROOT/release-stock"
+sh "$SHIM" stop
+touch "$ROOT/foreign-rules"
+calls=$(wc -l <"$ROOT/stock.log")
+if sh "$SHIM" stop 2>"$ROOT/err"; then check "stop refuses to clear another queue's stock chains" 0 1; fi
+if sh "$SHIM" start 2>"$ROOT/err"; then check "start refuses to replace another queue's stock chains" 0 1; fi
+check "stock chain conflict leaves the package alone" "$(wc -l <"$ROOT/stock.log")" "$calls"
+rm -f "$ROOT/foreign-rules"
+sed -i 's/^NFQUEUE_NUM=300$/NFQUEUE_NUM=300 # stock queue/' "$C"
+printf 'IPV6_ENABLED=""\n' >>"$C"
 printf '1\n' >"$ROOT/opt/var/run/nfqws2.pid"
-check "start ignores a recycled PID" "$(sh "$SHIM" start && kv service.pid)" "$SLEEPER"
+check "start accepts an annotated queue and ignores a recycled PID" "$(sh "$SHIM" start && kv service.pid)" "$SLEEPER"
+printf 'IPV6_ENABLED=\n' >"$C.run"
+check "stock-style blank runtime IPv6 remains disabled" "$(kv firewall.installed)" "1"
 
 rm "$ROOT/opt/etc/init.d/S51nfqws2"
 if sh "$SHIM" start 2>/dev/null; then check "missing stock fails" "exit 0" "exit 1"; else check "missing stock fails" "exit 1" "exit 1"; fi
