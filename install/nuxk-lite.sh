@@ -595,8 +595,17 @@ do_core() {
 }
 
 usque_retry_no_saved_intent() (
+    if [ -e "$R$P_CONF" ] || [ -L "$R$P_CONF" ]; then
+        [ -r "$R$P_CONF" ] || return 1
+        # Core accepts whitespace around keys; conf_get intentionally reads
+        # canonical shell assignments. Ambiguity must disable this retry.
+        awk '/^[[:space:]]*#/ {next} /STATE_DIR/ && !/^STATE_DIR=/ {exit 1}' "$R$P_CONF" || return 1
+    fi
     usque_state_dir=$(conf_get STATE_DIR)
-    usque_state_dir=${usque_state_dir:-/opt/etc/nuxk}
+    if [ -z "$usque_state_dir" ]; then
+        if [ -e "$R$P_CONF" ] && grep -q '^STATE_DIR=' "$R$P_CONF"; then return 1; fi
+        usque_state_dir=/opt/etc/nuxk
+    fi
     case "$usque_state_dir" in /*) ;; *) return 1 ;; esac
     # Any lifecycle file may hold an explicit stop; do not reinterpret it.
     [ ! -e "$R$usque_state_dir/engines/usque.json" ] &&

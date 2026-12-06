@@ -300,6 +300,13 @@ usque_retry_regressions() {
     forget_usque_fixture
     TEST_USQUE_INITIAL_DOWN=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
     check "new package preserves a saved native WARP transport" "$(wc -l <"$ROOT/usque-starts" | tr -d ' ')" "0"
+    sed 's/^STATE_DIR=/ STATE_DIR = /' "$C" >"$ROOT/usque-ambiguous-state.conf"
+    cp "$ROOT/usque-ambiguous-state.conf" "$C"
+    : >"$ROOT/usque-starts"
+    forget_usque_fixture
+    TEST_USQUE_INITIAL_DOWN=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
+    check "ambiguous StateDir never falls back to an unrelated default" "$(wc -l <"$ROOT/usque-starts" | tr -d ' ')" "0"
+    cp "$ROOT/usque-intent.conf" "$C"
     rm "$(f /opt/etc/horizon-intent-test/plane.json)"
     printf '{"run":false}\n' >"$(f /opt/etc/horizon-intent-test/engines/usque.json)"
     : >"$ROOT/usque-starts"
