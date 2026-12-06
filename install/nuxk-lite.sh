@@ -594,6 +594,23 @@ do_core() {
     return 0
 }
 
+usque_retry_no_saved_intent() (
+    usque_state_dir=$(conf_get STATE_DIR)
+    usque_state_dir=${usque_state_dir:-/opt/etc/nuxk}
+    case "$usque_state_dir" in /*) ;; *) return 1 ;; esac
+    # Any lifecycle file may hold an explicit stop; do not reinterpret it.
+    [ ! -e "$R$usque_state_dir/engines/usque.json" ] &&
+        [ ! -L "$R$usque_state_dir/engines/usque.json" ] || return 1
+    if [ -e "$R$usque_state_dir/plane.json" ] || [ -L "$R$usque_state_dir/plane.json" ]; then
+        [ -r "$R$usque_state_dir/plane.json" ] || return 1
+        # Presence is enough to preserve a prior WARP choice. An unreadable
+        # file or grep error also disables this optional automatic retry.
+        grep -Eq '"(warp_transport|warp_native_iface|warp_native_profile|warp_route_enabled)"[[:space:]]*:' "$R$usque_state_dir/plane.json"
+        [ "$?" = 1 ] || return 1
+    fi
+    return 0
+)
+
 do_usque() {
     step "WARP (usque)"
     fetch "usque-keenetic-$ARCH.ipk"
@@ -605,8 +622,12 @@ do_usque() {
     fi
     # postinst: picks a free opkgtun, creates the ndm interface, saves the
     # router's config, starts the service (the first start registers with WARP)
+    USQUE_INSTALLED=""
+    if [ ! -e "$R$P_USQUE" ] && [ ! -L "$R$P_USQUE" ] &&
+        [ -z "$(pkg_ver usque-keenetic)" ] && usque_retry_no_saved_intent; then
+        USQUE_INSTALLED=1
+    fi
     run "opkg install --force-reinstall '$TMP/usque-keenetic-$ARCH.ipk'" || die "usque-keenetic не установился"
-    USQUE_INSTALLED=1
     survey
     [ "$USQUE_READY" = 1 ] || die "usque установлен, но S51usque не отвечает на info — посмотрите /opt/var/log/usque.log"
     if [ "$USQUE_NOIF" = 1 ]; then
@@ -622,6 +643,8 @@ do_usque() {
 retry_usque_after_core() {
     [ "$USQUE_INSTALLED" = 1 ] || return 0
     USQUE_INSTALLED=""
+    # Core or a native editor may have recorded a choice during installation.
+    usque_retry_no_saved_intent || return 0
     [ -n "$USQUE_IFACE" ] && have ndmc && nd -c "show interface $USQUE_IFACE" >/dev/null 2>&1 || return 0
     "$R$P_USQUE" info 2>/dev/null | grep -q '^service.running 1' && return 0
     note "Повторно запускаю WARP после готовности Horizon"
@@ -1229,6 +1252,8 @@ mode_uninstall() {
                     core_pidof_rc=0
                     core_pids=$(pidof nuxk-core 2>/dev/null) || core_pidof_rc=$?
                     case "$core_pidof_rc" in 0 | 1) ;; *) break ;; esac
+                elif [ -z "$core_pid" ]; then
+                    die "Не удалось подтвердить остановку Core: нет PID и pidof; файлы и настройки сохранены"
                 fi
                 # This also guards a second uninstall after an earlier
                 # stop already removed the pidfile but Core still drains.

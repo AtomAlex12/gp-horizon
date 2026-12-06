@@ -124,6 +124,7 @@ install) shift; for p in "\$@"; do case "\$p" in --*) continue ;; esac; echo "In
     [ "\$(cat "\$p")" = "fake ipk" ] || exit 1
     echo "usque-keenetic - 0.4.0" >>"$STATE"
     mkdir -p "$NUXK_ROOT/opt/etc/usque" "$NUXK_ROOT/opt/etc/init.d"; echo 'IFACE="opkgtun0"' >"$NUXK_ROOT/opt/etc/usque/usque.conf"
+    if [ "\${TEST_USQUE_REPAIR_IFACE:-}" = 1 ]; then mkdir -p "$ROOT/ndm"; echo usque >"$ROOT/ndm/OpkgTun0"; fi
     rm -f "$NUXK_ROOT/opt/etc/usque/not-running"
     [ "\${TEST_USQUE_INITIAL_DOWN:-}" != 1 ] || touch "$NUXK_ROOT/opt/etc/usque/not-running"
     cat >"$NUXK_ROOT/opt/etc/init.d/S51usque" <<'USQUEINIT'
@@ -256,6 +257,12 @@ scout_version() { if [ -x "$SCOUT" ]; then "$SCOUT" version; else echo absent; f
 : >"$ROOT/scout-downloads"
 scout_downloads() { has "$ROOT/scout-downloads" requested; }
 
+forget_usque_fixture() {
+    rm -f "$(f /opt/etc/init.d/S51usque)"
+    sed '/^usque-keenetic /d' "$STATE" >"$ROOT/opkg-without-usque"
+    mv "$ROOT/opkg-without-usque" "$STATE"
+}
+
 usque_retry_regressions() {
     # Earlier rollback scenarios deliberately retain a newer installed shell.
     # Move this block to one matching signed release before invoking it.
@@ -263,23 +270,44 @@ usque_retry_regressions() {
     mkdir -p "$ROOT/ndm"
     echo usque >"$ROOT/ndm/OpkgTun0"
     : >"$ROOT/usque-starts"
-    rm -f "$(f /opt/etc/init.d/S51usque)"
+    forget_usque_fixture
     TEST_USQUE_INITIAL_DOWN=1 lite --yes --with-warp || { cat "$ROOT/out"; return 1; }
     check "with-warp retries initial registration once after Core health" "$(cat "$ROOT/usque-starts")" "start"
     check "with-warp retry starts the tunnel" "$("$(f /opt/etc/init.d/S51usque)" info | head -n 1)" "service.running 1"
     check "with-warp removes the premature manual restart advice" "$(has "$ROOT/out" 'после запуска nuxk нажмите')" "0"
     : >"$ROOT/usque-starts"
-    rm -f "$(f /opt/etc/init.d/S51usque)"
+    forget_usque_fixture
     lite --yes --with-warp || { cat "$ROOT/out"; return 1; }
     check "with-warp leaves a running new USQUE alone" "$(wc -l <"$ROOT/usque-starts" | tr -d ' ')" "0"
-    rm -f "$(f /opt/etc/init.d/S51usque)"
+    forget_usque_fixture
     TEST_USQUE_INITIAL_DOWN=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
     check "warp command retries once after Core health" "$(cat "$ROOT/usque-starts")" "start"
     : >"$ROOT/usque-starts"
-    rm -f "$(f /opt/etc/init.d/S51usque)"
+    forget_usque_fixture
     TEST_USQUE_INITIAL_DOWN=1 TEST_USQUE_RETRY_FAIL=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
     check "failed post-health retry is not repeated in a loop" "$(cat "$ROOT/usque-starts")" "start"
     check "failed post-health retry is reported in the final summary" "$(has "$ROOT/out" 'WARP не запущен после повторной попытки')" "1"
+    : >"$ROOT/usque-starts"
+    rm -f "$ROOT/ndm/OpkgTun0"
+    TEST_USQUE_INITIAL_DOWN=1 TEST_USQUE_REPAIR_IFACE=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
+    check "repairing an existing broken package does not retry start" "$(wc -l <"$ROOT/usque-starts" | tr -d ' ')" "0"
+    cp "$C" "$ROOT/usque-before-intent.conf"
+    sed 's#^STATE_DIR=.*#STATE_DIR="/opt/etc/horizon-intent-test"#' "$C" >"$ROOT/usque-intent.conf"
+    cp "$ROOT/usque-intent.conf" "$C"
+    mkdir -p "$(f /opt/etc/horizon-intent-test/engines)"
+    printf '{"warp_transport":"amneziawg","warp_native_iface":"Wireguard0"}\n' >"$(f /opt/etc/horizon-intent-test/plane.json)"
+    : >"$ROOT/usque-starts"
+    forget_usque_fixture
+    TEST_USQUE_INITIAL_DOWN=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
+    check "new package preserves a saved native WARP transport" "$(wc -l <"$ROOT/usque-starts" | tr -d ' ')" "0"
+    rm "$(f /opt/etc/horizon-intent-test/plane.json)"
+    printf '{"run":false}\n' >"$(f /opt/etc/horizon-intent-test/engines/usque.json)"
+    : >"$ROOT/usque-starts"
+    forget_usque_fixture
+    TEST_USQUE_INITIAL_DOWN=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
+    check "new package preserves a saved user stop intent" "$(wc -l <"$ROOT/usque-starts" | tr -d ' ')" "0"
+    check "saved user stop intent is unchanged" "$(cat "$(f /opt/etc/horizon-intent-test/engines/usque.json)")" '{"run":false}'
+    cp "$ROOT/usque-before-intent.conf" "$C"
     rm -f "$(f /opt/etc/usque/not-running)"
 }
 
@@ -358,6 +386,7 @@ check "no temp left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
 check "first install: no agent to check the signature yet" "$(has "$ROOT/out" 'подпись релиза проверит уже установленный агент')" "1"
 check "first install: WARPSCOUT from the signed bundle" "$(scout_version)" "0.16.0"
 if [ "${LITE_TEST_LIFECYCLE_ONLY:-}" = 1 ]; then lifecycle_regressions; exit "$fail"; fi
+if [ "${LITE_TEST_USQUE_ONLY:-}" = 1 ]; then usque_retry_regressions; exit "$fail"; fi
 
 # S99 removes its pidfile after SIGTERM; status alone can report stopped
 # while the process still owns the native settings we are about to clean.
@@ -374,13 +403,24 @@ $SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1 &&
     check "uninstall refuses an orphan Core after the pidfile is gone" "exit 0" "exit 1"
 check "orphan Core is still reported as running" "$(has "$ROOT/out" 'Core не остановлен')" "1"
 check "orphan Core retains the agent and configuration" "$([ -x "$(f /opt/usr/bin/nuxk-core)" ] && [ -f "$C" ] && echo kept)" "kept"
+# Exercise the exact uninstall function without an available pidof utility.
+# No privileged commands are available through this isolated have() boundary.
+(
+    eval "$(sed '/^# --- main /,$d' "$LITE")"
+    have() { case "$1" in pidof | ip6tables) return 1 ;; esac; command -v "$1" >/dev/null 2>&1; }
+    YES=1
+    CORE_STOP_WAIT=2
+    TMP=$(mktemp -d "$NUXK_ROOT/opt/tmp/nuxk-no-pidof.XXXXXX")
+    mode_uninstall
+) >"$ROOT/out" 2>&1 && check "missing PID and pidof must not permit native cleanup" "exit 0" "exit 1"
+check "missing process evidence is explicitly reported" "$(has "$ROOT/out" 'нет PID и pidof')" "1"
+check "missing process evidence retains the agent and configuration" "$([ -x "$(f /opt/usr/bin/nuxk-core)" ] && [ -f "$C" ] && echo kept)" "kept"
 kill "$STUCK_PID" 2>/dev/null || true
 wait "$STUCK_PID" 2>/dev/null || true
 STUCK_PID=""
 rm -f "$(f /opt/var/run/core-observed.pid)"
 [ ! -x "$(f /opt/etc/init.d/S99nuxk-core)" ] || "$(f /opt/etc/init.d/S99nuxk-core)" start >/dev/null
 if [ "${LITE_TEST_STOP_ONLY:-}" = 1 ]; then exit "$fail"; fi
-if [ "${LITE_TEST_USQUE_ONLY:-}" = 1 ]; then usque_retry_regressions; exit "$fail"; fi
 
 # 3. again: nothing to do — but a router set up before this installer gets
 # the nuxk command; the agent now there checks the release's signature
