@@ -96,6 +96,20 @@ check "install: the panel answers" "$(has "$ROOT/out" 'панель отвеча
 check "install: the update dir mounted" "$(has "$D/docker-compose.yml" './update:/var/lib/nuxk-update')" "1"
 check "install: the inbox writable for the controller" "$(stat -c %a "$D/update/inbox")" "777"
 
+# A Compose file owned by another user must stop the install before it pulls
+# or restarts anything using the stale image reference.
+chmod a-w "$D/docker-compose.yml"
+if [ ! -w "$D/docker-compose.yml" ]; then
+    cp "$ROOT/docker.log" "$ROOT/docker-before"
+    NUXK_VERSION=0.5.0-beta.5 sh "$FULL" install --yes --no-router >"$ROOT/out" 2>&1 &&
+        check "read-only compose: refused" "exit 0" "exit 1"
+    check "read-only compose: explains the failure" "$(has "$ROOT/out" 'нет прав на запись')" "1"
+    cmp -s "$ROOT/docker-before" "$ROOT/docker.log" ||
+        check "read-only compose: no pull or restart" "docker called" "docker untouched"
+    check "read-only compose: preserved image" "$(image_of)" "0.5.0-beta.5"
+fi
+chmod u+w "$D/docker-compose.yml"
+
 # 2. update without a version: a beta takes the newest beta, drafts aside
 releases v0.5.0:stable v0.6.0-beta.2:draft v0.6.0-beta.1:pre v0.5.0-beta.5:pre
 release 0.6.0-beta.1
