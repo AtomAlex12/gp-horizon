@@ -17,6 +17,14 @@ type warpSyncBackend struct {
 	failSave    bool
 }
 
+func (b *warpSyncBackend) SaveNativeWarpConfiguration(context.Context) error {
+	b.saves = append(b.saves, WarpRouteStatus{})
+	if b.failSave {
+		return errors.New("router save failed")
+	}
+	return nil
+}
+
 func (b *warpSyncBackend) SaveWarpConfiguration(context.Context) error {
 	snapshot := observeWarp(b.obs)
 	if snapshot == nil {
@@ -447,7 +455,9 @@ func TestWarpTransportSavesWithoutDomainRoutes(t *testing.T) {
 		{name: "change transport", wantSaves: 1},
 		{name: "reapply same native profile", native: true, wantSaves: 1},
 		{name: "failed transition", fail: true},
-		{name: "default policy", unscoped: true},
+		{name: "default policy", unscoped: true, wantSaves: 1},
+		{name: "default policy native profile", native: true, unscoped: true, wantSaves: 1},
+		{name: "default policy failed transition", fail: true, unscoped: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -496,6 +506,31 @@ func TestWarpTransportSavesWithoutDomainRoutes(t *testing.T) {
 				t.Fatalf("poll or empty route plan repeated transport save: saves=%+v, writes=%+v", b.saves, b.writes)
 			}
 		})
+	}
+}
+
+func TestNativeWarpLifecycleSaveRetriesWithoutRepeatingAction(t *testing.T) {
+	for _, scoped := range []bool{false, true} {
+		m, b, store := warpSyncFixture(t)
+		if !scoped {
+			b.obs.WarpPolicy = ""
+		}
+		b.failSave = true
+		calls := 0
+		err := m.RunNativeWarpAction(t.Context(), func(context.Context) (bool, error) {
+			calls++
+			return true, nil
+		})
+		if err == nil || calls != 1 || len(b.saves) != 1 {
+			t.Fatalf("scoped=%v: calls=%d, saves=%d, err=%v", scoped, calls, len(b.saves), err)
+		}
+		b.failSave = false
+		restarted := NewManager(b, store, m.Cfg)
+		restarted.Reconcile(t.Context())
+		restarted.Reconcile(t.Context())
+		if calls != 1 || len(b.saves) != 2 || restarted.Status().LastError != "" {
+			t.Fatalf("scoped=%v: calls=%d, saves=%d, status=%+v", scoped, calls, len(b.saves), restarted.Status())
+		}
 	}
 }
 

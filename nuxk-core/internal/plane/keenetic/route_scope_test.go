@@ -22,6 +22,7 @@ type routeScopeFirmware struct {
 	ignoreAdd      string
 	permits        map[string]bool
 	failSave       bool
+	nonGlobal      string
 }
 
 func routeScopeBackend(t *testing.T, fw *routeScopeFirmware) *Backend {
@@ -98,6 +99,10 @@ func (f *routeScopeFirmware) serve(w http.ResponseWriter, r *http.Request) {
 				sign = "+"
 			}
 			f.changes = append(f.changes, "permit"+sign+name)
+			if enable && name == f.nonGlobal {
+				reply(map[string]string{"status": "error", "message": "no such global interface: " + name})
+				return
+			}
 			if f.permits == nil {
 				f.permits = make(map[string]bool)
 			}
@@ -258,6 +263,28 @@ func TestSaveWarpConfigurationRequiresScopeAndChecksRCIStatus(t *testing.T) {
 	}
 	fw.failSave = false
 	if err := backend.SaveWarpConfiguration(ctx); err != nil || !slices.Equal(fw.changes, []string{"save", "save"}) {
+		t.Fatalf("wrong save command or retries: err=%v, writes=%v", err, fw.changes)
+	}
+}
+
+func TestWireGuardPermitReportsKeeneticGlobalInterfaceRequirement(t *testing.T) {
+	fw := &routeScopeFirmware{nonGlobal: "Wireguard0"}
+	backend := routeScopeBackend(t, fw)
+	attempted, err := backend.setRoutePermit(t.Context(), "Wireguard0", true)
+	if !attempted || err == nil || !strings.Contains(err.Error(), "«Использовать для выхода в интернет»") ||
+		!strings.Contains(err.Error(), "no such global interface: Wireguard0") || fw.permits["Wireguard0"] {
+		t.Fatalf("non-global permit must preserve the native refusal and explain the requirement: attempted=%v, err=%v, permits=%v", attempted, err, fw.permits)
+	}
+}
+
+func TestSaveNativeWarpConfigurationWorksWithoutHorizonPolicy(t *testing.T) {
+	fw := &routeScopeFirmware{failSave: true}
+	backend := routeScopeBackend(t, fw)
+	if err := backend.SaveNativeWarpConfiguration(t.Context()); err == nil || !strings.Contains(err.Error(), "save refused") {
+		t.Fatalf("RCI rejected save without returning its error: %v", err)
+	}
+	fw.failSave = false
+	if err := backend.SaveNativeWarpConfiguration(t.Context()); err != nil || !slices.Equal(fw.changes, []string{"save", "save"}) {
 		t.Fatalf("wrong save command or retries: err=%v, writes=%v", err, fw.changes)
 	}
 }

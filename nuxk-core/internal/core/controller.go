@@ -781,6 +781,11 @@ func (c *Controller) converge(ctx context.Context, k engine.Kind, st *EngineStat
 		slog.Warn("converge", "engine", k, "err", err)
 	}
 	c.setLastErr(k, err)
+	if err == nil && k == engine.KindUsque && st.Detail["native_admin_state"] != "" {
+		if desired, readErr := c.Store.LoadDesired(k); readErr == nil {
+			st.WantRun = desired.Run
+		}
+	}
 }
 
 // harden keeps nfqws2's endpoints list = manual endpoints ∪ the IPs the

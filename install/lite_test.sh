@@ -10,12 +10,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 TOP=$(cd "$HERE/.." && pwd)
 LITE="$HERE/nuxk-lite.sh"
 ROOT=$(mktemp -d)
-trap 'rm -rf "$ROOT"' EXIT
+STUCK_PID=""
+trap '[ -z "$STUCK_PID" ] || kill "$STUCK_PID" 2>/dev/null || true; rm -rf "$ROOT"' EXIT
 PY=""
 for p in python3 python; do "$p" -c 1 >/dev/null 2>&1 && PY=$(command -v "$p") && break; done
 [ -n "$PY" ] || { echo "need python3"; exit 1; }
 command -v ssh-keygen >/dev/null 2>&1 || { echo "need ssh-keygen"; exit 1; }
 REAL_CURL=$(command -v curl)
+REAL_FIND=$(command -v find)
+REAL_DATE=$(command -v date)
+REAL_SLEEP=$(command -v sleep)
 # file:// URLs for curl; a Windows-native curl (Git Bash) wants D:/… paths
 furl() { if command -v cygpath >/dev/null 2>&1; then echo "file:///$(cygpath -m "$1")"; else echo "file://$1"; fi; }
 
@@ -40,6 +44,15 @@ release() { # release VERSION [broken] [scout] — broken: an agent that never a
 # ${2:+BROKEN}
 case "\$1" in
 -version) echo "nuxk-core $v abc123" ;;
+-config)
+    [ "\$3" = -cleanup-horizon ] || exit 1
+    [ ! -f "$ROOT/cleanup-unsupported" ] || { echo 'flag provided but not defined: -cleanup-horizon' >&2; exit 2; }
+    [ ! -f "$ROOT/cleanup-fails" ] || { echo 'managed policy conflict' >&2; exit 1; }
+    [ ! -f "$NUXK_ROOT/opt/var/run/nuxk.running" ] || exit 1
+    [ -f "\$2" ] && [ -x "$NUXK_ROOT/opt/etc/nuxk/engines/S51nfqws2-nuxk" ] || exit 1
+    rm -f "$ROOT/native-owned"
+    echo cleaned >>"$ROOT/cleanup.log"
+    ;;
 -verify)
     ssh-keygen -Y verify -f "$ROOT/signers" -I release@nuxk-horizon -n nuxk-release -s "\$2.sig" <"\$2" >/dev/null 2>&1 ||
         { echo "подпись не сходится" >&2; exit 1; }
@@ -53,7 +66,7 @@ EOF
 M="$NUXK_ROOT/opt/var/run/nuxk.running"
 case "$1" in
 restart | start) mkdir -p "$(dirname "$M")"; touch "$M"; env | grep '^NUXK_' | grep -v -e '^NUXK_ROOT=' -e '^NUXK_TEST_WAIT=' | sort >"$M.env"; echo "Started nuxk-core" ;;
-stop) rm -f "$M" ;;
+stop) [ ! -f "$NUXK_ROOT/stop-fails" ] || exit 1; rm -f "$M" "$NUXK_ROOT/opt/var/run/nuxk-core.pid" ;;
 status) [ -f "$M" ] && echo "nuxk-core is running" || echo "nuxk-core is stopped" ;;
 esac
 EOF
@@ -114,6 +127,7 @@ install) shift; for p in "\$@"; do case "\$p" in --*) continue ;; esac; echo "In
     printf '#!/bin/sh\n[ "\$1" = info ] && { echo "service.running 1"; echo "tunnel.state connected"; }\ntrue\n' >"$NUXK_ROOT/opt/etc/init.d/S51usque"
     chmod +x "$NUXK_ROOT/opt/etc/init.d/S51usque"; continue ;;
   nfqws2-keenetic)
+    wget -q -O "$ROOT/package-download" https://test.invalid/nfqws2 || exit 1
     mkdir -p "$NUXK_ROOT/opt/etc/init.d"; printf '#!/bin/sh\necho stock \$1\n' >"$NUXK_ROOT/opt/etc/init.d/S51nfqws2"; chmod +x "$NUXK_ROOT/opt/etc/init.d/S51nfqws2" ;;
   esac
   echo "\$p - 1.0-test" >>"$STATE"; done ;;
@@ -139,17 +153,55 @@ case "\$2" in
 esac
 EOF
 printf '#!/bin/sh\necho "5: br0    inet 192.168.9.1/24 brd 192.168.9.255 scope global br0"\n' >"$BIN/ip"
-printf '#!/bin/sh\nfor m in nfnetlink_queue xt_NFQUEUE xt_connbytes xt_multiport; do echo "$m 1 0"; done\n' >"$BIN/lsmod"
+cat >"$BIN/lsmod" <<'EOF'
+#!/bin/sh
+for m in nfnetlink_queue xt_NFQUEUE xt_connbytes xt_multiport; do
+    [ "$m" != xt_multiport ] || [ "${TEST_BUILTIN_MULTIPORT:-}" != 1 ] || continue
+    echo "$m 1 0"
+done
+EOF
+cat >"$BIN/find" <<EOF
+#!/bin/sh
+case "\$*" in *xt_multiport.ko*) [ "\${TEST_BUILTIN_MULTIPORT:-}" != 1 ] || exit 0 ;; esac
+exec "$REAL_FIND" "\$@"
+EOF
+# A real package postinst inherits the installer's PATH. Hopper's BusyBox
+# wget shadows the HTTPS-capable Entware binary in /opt/bin.
+mkdir -p "$NUXK_ROOT/opt/bin" "$NUXK_ROOT/proc/net"
+printf '#!/bin/sh\necho "wget: not an http or ftp url" >&2\nexit 1\n' >"$BIN/wget"
+printf '#!/bin/sh\nprintf "verified package download\\n" >"$3"\n' >"$NUXK_ROOT/opt/bin/wget"
+chmod +x "$NUXK_ROOT/opt/bin/wget"
+printf 'multiport\n' >"$NUXK_ROOT/proc/net/ip_tables_matches"
 # curl: the real one for file://; the agent's healthz (not a broken one's) and
 # the router's RCI answer here
 cat >"$BIN/curl" <<EOF
 #!/bin/sh
 case "\$*" in
-*/api/v1/healthz*) grep -q BROKEN "$NUXK_ROOT/opt/usr/bin/nuxk-core" 2>/dev/null && exit 7; echo '{"status":"ok"}'; exit 0 ;;
+*/api/v1/healthz*)
+    grep -q BROKEN "$NUXK_ROOT/opt/usr/bin/nuxk-core" 2>/dev/null && exit 7
+    if [ -n "\${TEST_HEALTH_DELAY:-}" ]; then
+        [ "\$(cat "$ROOT/health-clock")" -ge "\$TEST_HEALTH_DELAY" ] || exit 7
+    fi
+    echo '{"status":"ok"}'; exit 0 ;;
 *:79/rci/*) echo "\$*" >>"$ROOT/rci.log"; echo '{}'; exit 0 ;;
 */warpscout-*) echo requested >>"$ROOT/scout-downloads" ;;
 esac
+[ "\${TEST_OFFLINE:-}" != 1 ] || { echo attempted >>"$ROOT/offline-downloads"; echo 'Network unreachable' >&2; exit 7; }
 exec "$REAL_CURL" "\$@"
+EOF
+cat >"$BIN/date" <<EOF
+#!/bin/sh
+if [ -n "\${TEST_HEALTH_DELAY:-}" ] && [ "\$*" = +%s ]; then cat "$ROOT/health-clock"; exit 0; fi
+exec "$REAL_DATE" "\$@"
+EOF
+cat >"$BIN/sleep" <<EOF
+#!/bin/sh
+if [ -n "\${TEST_HEALTH_DELAY:-}" ] && [ "\$*" = 1 ]; then
+    n=\$(cat "$ROOT/health-clock")
+    echo \$((n + 1)) >"$ROOT/health-clock"
+    exit 0
+fi
+exec "$REAL_SLEEP" "\$@"
 EOF
 printf '#!/bin/sh\nexec "%s" -c "import zipfile,sys; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[2]).read(sys.argv[3]))" "$@"\n' "$PY" >"$BIN/unzip"
 # KeeneticOS 5.01's BusyBox od knows neither -A nor -t: nothing may rest on it
@@ -163,7 +215,7 @@ export PATH="$BIN:$PATH"
 export NUXK_BASE_URL=$(furl "$REL")
 export NO_COLOR=1
 export LD_LIBRARY_PATH="$ROOT/opt-lib" # as in an Entware shell: /opt/lib first
-export NUXK_TEST_WAIT=2 # a dead agent: 2 s, not 15
+export NUXK_TEST_WAIT=2 # dead-agent fixtures retain a short timeout
 
 fail=0
 check() { # check DESC ACTUAL EXPECTED
@@ -178,6 +230,29 @@ scout_version() { if [ -x "$SCOUT" ]; then "$SCOUT" version; else echo absent; f
 : >"$ROOT/scout-downloads"
 scout_downloads() { has "$ROOT/scout-downloads" requested; }
 
+lifecycle_regressions() {
+    # The real Hopper needed 21 seconds before healthz became available.
+    # A fixture clock exercises that delay without waiting in real time.
+    release 0.4.0
+    printf '0\n' >"$ROOT/health-clock"
+    if NUXK_TEST_WAIT= TEST_HEALTH_DELAY=21 $SH "$(f /opt/bin/nuxk)" update --yes >"$ROOT/out" 2>&1; then
+        check "slow startup: API readiness after 21 seconds permits the update" "updated" "updated"
+    else
+        check "slow startup: API readiness after 21 seconds permits the update" "rolled back" "updated"
+    fi
+    check "slow startup: new agent remains installed" "$("$(f /opt/usr/bin/nuxk-core)" -version)" "nuxk-core 0.4.0 abc123"
+    check "slow startup: readiness returns before the timeout" "$(cat "$ROOT/health-clock")" "21"
+    : >"$ROOT/offline-downloads"
+    if TEST_OFFLINE=1 $SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1; then
+        check "offline uninstall succeeds with the installed Core" "removed" "removed"
+    else
+        check "offline uninstall succeeds with the installed Core" "failed" "removed"
+    fi
+    check "offline uninstall attempts no release downloads" "$(wc -l <"$ROOT/offline-downloads" | tr -d ' ')" "0"
+    check "offline uninstall removes the agent" "$([ ! -e "$(f /opt/usr/bin/nuxk-core)" ] && echo gone)" "gone"
+    check "offline uninstall retains its configuration" "$(has "$(f /opt/etc/nuxk.removed/nuxk.conf)" 'API_TOKEN')" "1"
+}
+
 release 0.3.0 '' 0.16.0
 
 # 1. a file that isn't the release's: refused before anything is written
@@ -190,11 +265,13 @@ check "tampered: not even packages" "$(grep -c '^opkg install\|^opkg update' "$R
 cp "$ROOT/good" "$REL/nuxk-core-x86_64"
 
 # 2. a fresh router, defaults: deps, nfqws2, agent, config — no WARP, no VLESS
-lite --yes || { cat "$ROOT/out"; exit 1; }
+TEST_BUILTIN_MULTIPORT=1 lite --yes || { cat "$ROOT/out"; exit 1; }
 [ -n "${SHOW:-}" ] && cat "$ROOT/out" # SHOW=1: what a person sees
 check "installed agent" "$("$(f /opt/usr/bin/nuxk-core)" -version)" "nuxk-core 0.3.0 abc123"
 check "deps installed" "$(has "$ROOT/opkg.log" 'install ca-certificates ipset')" "1"
 check "nfqws2 feed" "$(has "$(f /opt/etc/opkg/nfqws2-keenetic.conf)" 'nfqws2-keenetic https://nfqws.github.io')" "1"
+check "package postinst uses Entware HTTPS wget ahead of BusyBox" "$(has "$ROOT/package-download" 'verified package download')" "1"
+check "built-in multiport does not report a missing kernel module" "$(has "$ROOT/out" 'нет xt_multiport')" "0"
 check "web unpacked" "$(has "$(f /opt/share/www/nuxk/index.html)" 'nuxk 0.3.0')" "1"
 check "adapter" "$(has "$(f /opt/etc/nuxk/engines/S51nfqws2-nuxk)" 'nuxk adapter shim over the STOCK')" "1"
 check "nuxk command" "$(has "$(f /opt/bin/nuxk)" 'VERSION="0.3.0"')" "1"
@@ -216,6 +293,23 @@ check "the panel's address" "$(has "$ROOT/out" 'Панель   http://192.168.9.
 check "no temp left" "$(ls "$(f /opt/tmp)" | wc -l | tr -d ' ')" "0"
 check "first install: no agent to check the signature yet" "$(has "$ROOT/out" 'подпись релиза проверит уже установленный агент')" "1"
 check "first install: WARPSCOUT from the signed bundle" "$(scout_version)" "0.16.0"
+
+# S99 removes its pidfile after SIGTERM; status alone can report stopped
+# while the process still owns the native settings we are about to clean.
+sleep 60 &
+STUCK_PID=$!
+printf '%s\n' "$STUCK_PID" >"$(f /opt/var/run/nuxk-core.pid)"
+$SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1 &&
+    check "uninstall refuses a live Core PID after the pidfile is removed" "exit 0" "exit 1"
+check "live Core PID is reported as an incomplete stop" "$(has "$ROOT/out" 'Core не остановлен')" "1"
+check "live Core PID retains the agent, command and configuration" "$([ -x "$(f /opt/usr/bin/nuxk-core)" ] && [ -x "$(f /opt/bin/nuxk)" ] && [ -f "$C" ] && echo kept)" "kept"
+check "live Core PID prevents native cleanup" "$([ ! -f "$ROOT/cleanup.log" ] && echo skipped)" "skipped"
+kill "$STUCK_PID" 2>/dev/null || true
+wait "$STUCK_PID" 2>/dev/null || true
+STUCK_PID=""
+[ ! -x "$(f /opt/etc/init.d/S99nuxk-core)" ] || "$(f /opt/etc/init.d/S99nuxk-core)" start >/dev/null
+if [ "${LITE_TEST_STOP_ONLY:-}" = 1 ]; then exit "$fail"; fi
+if [ "${LITE_TEST_LIFECYCLE_ONLY:-}" = 1 ]; then lifecycle_regressions; exit "$fail"; fi
 
 # 3. again: nothing to do — but a router set up before this installer gets
 # the nuxk command; the agent now there checks the release's signature
@@ -359,13 +453,29 @@ check "status: running" "$(has "$ROOT/out" '0.3.1 · работает')" "1"
 
 # 13. uninstall: agent gone, routing objects dropped, config and lists aside
 : >"$ROOT/rci.log"
+touch "$ROOT/native-owned" "$ROOT/native-foreign" "$NUXK_ROOT/stop-fails"
+nuxk uninstall --yes && check "uninstall refuses to clean while core remains running" "exit 0" "exit 1"
+check "failed stop retains the installed command and config" "$([ -x "$(f /opt/bin/nuxk)" ] && [ -f "$C" ] && echo kept)" "kept"
+check "failed stop leaves native state alone" "$([ -f "$ROOT/native-owned" ] && echo kept)" "kept"
+rm "$NUXK_ROOT/stop-fails"
+touch "$ROOT/cleanup-fails"
+nuxk uninstall --yes && check "uninstall fails when native cleanup fails" "exit 0" "exit 1"
+check "cleanup failure retains agent, shim and config" "$([ -x "$(f /opt/usr/bin/nuxk-core)" ] && [ -x "$(f /opt/etc/nuxk/engines/S51nfqws2-nuxk)" ] && [ -f "$C" ] && echo kept)" "kept"
+check "cleanup failure leaves native state alone" "$([ -f "$ROOT/native-owned" ] && echo kept)" "kept"
+rm "$ROOT/cleanup-fails"
+touch "$ROOT/cleanup-unsupported"
+nuxk uninstall --yes && check "uninstall refuses an old core without cleanup CLI" "exit 0" "exit 1"
+check "old core requires an explicit upgrade" "$(has "$ROOT/out" 'обновите')" "1"
+check "old core retains configuration" "$([ -f "$C" ] && echo kept)" "kept"
+rm "$ROOT/cleanup-unsupported"
 $SH "$(f /opt/bin/nuxk)" uninstall --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; exit 1; }
-check "uninstall: agent gone" "$(ls "$(f /opt/usr/bin)" | wc -l | tr -d ' ')" "0"
+check "uninstall: agent gone" "$([ ! -e "$(f /opt/usr/bin/nuxk-core)" ] && echo gone)" "gone"
 check "uninstall: the kept version gone" "$([ -e "$(f /opt/var/lib/nuxk/prev)" ] && echo left || echo gone)" "gone"
 check "uninstall: command gone" "$([ -e "$(f /opt/bin/nuxk)" ] && echo left || echo gone)" "gone"
 check "uninstall: config aside" "$(has "$(f /opt/etc/nuxk.removed/nuxk.conf)" 'API_TOKEN')" "1"
-check "uninstall: nuxk routes dropped" "$(has "$ROOT/rci.log" '"group":"nuxk-vless","interface":"OpkgTun2","no":true')" "1"
-check "uninstall: nuxk DNS taken out of the DNS proxy" "$(has "$ROOT/rci.log" '"parse":"no ip name-server 192.168.9.1:53053"')" "1"
+check "uninstall: owned native state removed after stopping core" "$([ ! -f "$ROOT/native-owned" ] && echo gone)" "gone"
+check "uninstall: foreign native state retained" "$([ -f "$ROOT/native-foreign" ] && echo kept)" "kept"
+check "uninstall: does not issue unchecked legacy RCI deletions" "$(wc -l <"$ROOT/rci.log" | tr -d ' ')" "0"
 check "uninstall: xray kept by default" "$([ -x "$(f /opt/sbin/xray)" ] && echo kept || echo gone)" "kept"
 check "uninstall: SmartDNS goes with nuxk" "$([ -e "$(f /opt/sbin/smartdns)" ] || [ -e "$(f /opt/etc/init.d/S53smartdns-nuxk)" ] && echo left || echo gone)" "gone"
 check "uninstall: nfqws2's list stays" "$(has "$(f /opt/etc/nfqws2/lists/user.list)" 'youtube.com')" "1"
@@ -465,6 +575,8 @@ for kos in 5.01.C.0.0-2 unavailable 5.02broken; do
 done
 TEST_KOS=5.02.C.0.0-2 nuxk scout --yes || { cat "$ROOT/out"; exit 1; }
 check "Hopper firmware: direct Scout install succeeds" "$(scout_version)" "0.17.0"
+
+lifecycle_regressions
 
 [ "$fail" = 0 ] && echo "all lite installer tests passed"
 exit "$fail"

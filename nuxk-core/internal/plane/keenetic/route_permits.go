@@ -98,6 +98,9 @@ func (b *Backend) setRoutePermit(ctx context.Context, name string, allow bool) (
 		command = "no permit"
 	}
 	if err := b.post(ctx, map[string]any{"parse": "ip policy " + horizonRoutePolicyID + " " + command + " global " + name}); err != nil {
+		if allow && strings.HasPrefix(name, "Wireguard") && strings.Contains(err.Error(), "no such global interface") {
+			err = fmt.Errorf("KeeneticOS требует флажок «Использовать для выхода в интернет» для включения %s в политику Horizon: %w", name, err)
+		}
 		return true, err
 	}
 	current, err = b.readRoutePermits(ctx)

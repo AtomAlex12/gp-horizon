@@ -19,9 +19,12 @@ type WarpRouteStatus struct {
 
 type desiredState struct {
 	Desired
-	WarpSync  *warpSyncState  `json:"warp_sync,omitempty"`
-	VlessSave *vlessSaveState `json:"vless_save,omitempty"`
-	VlessSync *vlessSyncState `json:"vless_sync,omitempty"`
+	WarpSync *warpSyncState `json:"warp_sync,omitempty"`
+	// NativeWarpSave is independent of route scope and records only verified
+	// lifecycle changes. It survives a failed firmware save.
+	NativeWarpSave bool            `json:"native_warp_save,omitempty"`
+	VlessSave      *vlessSaveState `json:"vless_save,omitempty"`
+	VlessSync      *vlessSyncState `json:"vless_sync,omitempty"`
 }
 
 // A VLESS edit made in Horizon is pending until reconciliation checks its
@@ -177,6 +180,10 @@ type warpConfigurationSaver interface {
 	SaveWarpConfiguration(context.Context) error
 }
 
+type nativeWarpConfigurationSaver interface {
+	SaveNativeWarpConfiguration(context.Context) error
+}
+
 func (m *Manager) saveRouteConfiguration(ctx context.Context, state *desiredState, warpConfirmed, vlessConfirmed bool) error {
 	sync := state.WarpSync
 	saveWarp := sync != nil && sync.SaveRequired
@@ -187,14 +194,24 @@ func (m *Manager) saveRouteConfiguration(ctx context.Context, state *desiredStat
 	if vlessPending && !vlessConfirmed || saveWarp && (sync.Pending || !warpConfirmed) {
 		return nil
 	}
-	if !saveWarp && !vlessConfirmed {
+	if !saveWarp && !vlessConfirmed && !state.NativeWarpSave {
 		return nil
 	}
-	if saver, ok := m.B.(warpConfigurationSaver); ok {
-		if err := saver.SaveWarpConfiguration(ctx); err != nil {
-			return fmt.Errorf("KeeneticOS применил изменения маршрутизации, но не сохранил конфигурацию: %w", err)
+	var err error
+	if saveWarp || vlessConfirmed {
+		if saver, ok := m.B.(warpConfigurationSaver); ok {
+			err = saver.SaveWarpConfiguration(ctx)
 		}
+	} else if saver, ok := m.B.(nativeWarpConfigurationSaver); ok {
+		err = saver.SaveNativeWarpConfiguration(ctx)
 	}
+	if err != nil {
+		if !saveWarp && !vlessConfirmed {
+			return fmt.Errorf("KeeneticOS применил состояние WireGuard, но не сохранил конфигурацию: %w", err)
+		}
+		return fmt.Errorf("KeeneticOS применил изменения маршрутизации, но не сохранил конфигурацию: %w", err)
+	}
+	state.NativeWarpSave = false
 	if saveWarp {
 		sync.SaveRequired = false
 	}

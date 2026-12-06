@@ -13,10 +13,6 @@ import (
 
 const managedDescription = "Horizon-WARP-Managed"
 
-// Keenetic policies can permit only global interfaces. Use the lowest
-// positive priority for a Horizon-managed tunnel.
-const managedGlobalPriority = "1"
-
 var (
 	errNativeOccupied = errors.New("интерфейс WireGuard Keenetic занят другим подключением")
 	errNativeMissing  = errors.New("выберите и примените профиль WARPSCOUT, чтобы создать WireGuard Keenetic")
@@ -219,7 +215,9 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 			return errNativeSnapshot
 		}
 		marked = true
-		if err := a.applyImportedProfile(ctx, config, target, managedGlobalPriority); err != nil {
+		// First import must never opt WireGuard into the router's Internet
+		// connections. Re-apply and verify this after the firmware importer.
+		if err := a.applyImportedProfile(ctx, config, target, ""); err != nil {
 			return err
 		}
 		a.configured.Store(true)

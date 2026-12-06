@@ -173,6 +173,14 @@ func (b *Backend) SaveWarpConfiguration(ctx context.Context) error {
 	return b.post(ctx, map[string]any{"parse": "system configuration save"})
 }
 
+// SaveNativeWarpConfiguration persists a confirmed WireGuard interface change.
+// The interface's administrative setting is independent of DNS policy scope.
+func (b *Backend) SaveNativeWarpConfiguration(ctx context.Context) error {
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+	return b.post(ctx, map[string]any{"parse": "system configuration save"})
+}
+
 // SetHorizonRoutePolicy moves the managed routes between the default table
 // and the existing native policy. The caller controls native membership and
 // ensures that PolicyNuxk is already present before enabling the scope.

@@ -76,6 +76,27 @@ func (m *Manager) checkNativeWarpOwnership(observed Observed) error {
 
 type WarpTransition func(prepare, bind, restore func(context.Context) error, commit func() error) error
 
+// RunNativeWarpAction keeps standalone lifecycle changes and their save in the
+// same critical section as route reconciliation and profile transitions.
+func (m *Manager) RunNativeWarpAction(ctx context.Context, action func(context.Context) (bool, error)) error {
+	m.edit.Lock()
+	defer m.edit.Unlock()
+	s, err := m.loadDesiredState()
+	if err != nil {
+		return err
+	}
+	save, err := action(ctx)
+	if err != nil || !save {
+		return err
+	}
+	s.NativeWarpSave = true
+	if err := m.Store.SaveJSON(stateName, s); err != nil {
+		return err
+	}
+	m.Kick()
+	return m.saveRouteConfiguration(ctx, &s, false, false)
+}
+
 // SwitchWarp serializes a transport transition with edits to plane.json and
 // with automatic reconciliation. Only the nuxk-warp route changes here.
 func (m *Manager) SwitchWarp(ctx context.Context, target, oldDevice string, transition WarpTransition) error {
@@ -262,6 +283,7 @@ func (m *Manager) switchWarp(ctx context.Context, target, oldDevice, nativeProfi
 		if nativeProfileID != "" {
 			s.WarpNativeProfile = &NativeWarpProfile{Interface: m.Cfg.WarpNativeIface, ID: nativeProfileID}
 		}
+		interfaceChanged := previous != target || nativeProfileID != ""
 		if scoped {
 			if latestWarp == nil {
 				return errors.New("KeeneticOS не подтвердил состояние маршрута WARP")
@@ -271,13 +293,14 @@ func (m *Manager) switchWarp(ctx context.Context, target, oldDevice, nativeProfi
 			}
 			// A transport switch or profile import also changes the router's
 			// interface configuration, even without any WARP DNS route.
-			interfaceChanged := previous != target || nativeProfileID != ""
 			if _, saver := m.B.(warpConfigurationSaver); saver && (interfaceChanged || !oldObserved.equal(latestWarp)) {
 				s.WarpSync.SaveRequired = true
 			}
 			s.WarpSync.Pending = false
 			s.WarpSync.Intent = desiredWarpIntent(s.Desired, m.warpInterface(target))
 			s.WarpSync.Observed = *latestWarp
+		} else if _, saver := m.B.(nativeWarpConfigurationSaver); saver && interfaceChanged && m.Cfg.WarpNativeIface != "" {
+			s.NativeWarpSave = true
 		}
 		if err := m.Store.SaveJSON(stateName, s); err != nil {
 			return err

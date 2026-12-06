@@ -29,6 +29,10 @@
 VERSION="@VERSION@" # stamped by the release; unstamped = the latest release
 REPO="${NUXK_REPO:-AtomAlex12/gp-horizon}"
 R="${NUXK_ROOT:-}"
+# Package postinst scripts invoke wget by name. Entware's HTTPS-capable
+# wget must win over the firmware BusyBox applet in /opt/usr/bin.
+PATH="$R/opt/bin:$PATH"
+export PATH
 
 # xray: the official XTLS release, pinned by version and by each archive's
 # SHA-256 (from its .dgst). MIPS routers take the soft-float build: most
@@ -358,6 +362,8 @@ survey() {
     NFQ_VER=$(pkg_ver nfqws2-keenetic)
     MISSING_KMODS=""
     for m in nfnetlink_queue xt_NFQUEUE xt_connbytes xt_multiport; do
+        # A built-in match is registered here without a .ko or lsmod entry.
+        if [ "$m" = xt_multiport ] && grep -qx multiport "$R/proc/net/ip_tables_matches" 2>/dev/null; then continue; fi
         lsmod 2>/dev/null | awk '{ print $1 }' | grep -qx "$m" && continue
         find "/lib/modules/$(uname -r)" -name "$m.ko*" 2>/dev/null | grep -q . && continue
         MISSING_KMODS="$MISSING_KMODS $m"
@@ -533,13 +539,16 @@ healthy() {
     listen=$(conf_get LISTEN)
     host=${listen%:*} port=${listen##*:}
     case "$host" in "" | 0.0.0.0 | "[::]") host=127.0.0.1 ;; esac
-    i=0
-    while [ "$i" -lt "$HEALTH_WAIT" ]; do
-        curl -fsS -m 2 "http://$host:${port:-4141}/api/v1/healthz" >/dev/null 2>&1 && return 0
+    health_deadline=$(( $(date +%s) + HEALTH_WAIT ))
+    while :; do
+        health_remaining=$((health_deadline - $(date +%s)))
+        [ "$health_remaining" -gt 0 ] || return 1
+        health_probe_wait=2
+        [ "$health_remaining" -ge 2 ] || health_probe_wait=$health_remaining
+        curl -fsS -m "$health_probe_wait" "http://$host:${port:-4141}/api/v1/healthz" >/dev/null 2>&1 && return 0
+        [ "$(date +%s)" -lt "$health_deadline" ] || return 1
         sleep 1
-        i=$((i + 1))
     done
-    return 1
 }
 
 do_core() {
@@ -1183,16 +1192,33 @@ mode_uninstall() {
     STEPS=2
     [ "$XRAY_READY" = 1 ] && STEPS=3
     step "nuxk-core"
-    [ -x "$R$P_INIT" ] && "$R$P_INIT" stop >/dev/null 2>&1
-    # nuxk never saves its routing objects, but the firmware saves the whole
-    # running config on any change in its web interface: dropped here from
-    # the running config, they leave the saved one with the next save
-    for g in "nuxk-warp:$(conf_get PLANE_IFACE_WARP)" "nuxk-vless:$(conf_get PLANE_IFACE_VLESS)"; do
-        grp=${g%%:*} ifc=${g#*:}
-        [ -n "$ifc" ] && curl -fsS -m 5 -X POST http://127.0.0.1:79/rci/ -d "{\"dns-proxy\":{\"route\":{\"group\":\"$grp\",\"interface\":\"$ifc\",\"no\":true}}}" >/dev/null 2>&1
-        curl -fsS -m 5 -X POST http://127.0.0.1:79/rci/ -d "{\"object-group\":{\"fqdn\":{\"$grp\":{\"no\":true}}}}" >/dev/null 2>&1
+    [ -x "$R$P_INIT" ] || die "Нет $P_INIT: не удалось подтвердить остановку Core; файлы сохранены"
+    core_pid=""
+    if [ -f "$R/opt/var/run/nuxk-core.pid" ]; then
+        core_pid=$(cat "$R/opt/var/run/nuxk-core.pid" 2>/dev/null) || die "Не удалось прочитать PID Core; файлы сохранены"
+        case "$core_pid" in '' | *[!0-9]* | 0 | 1) die "Некорректный PID Core; файлы сохранены" ;; esac
+    fi
+    "$R$P_INIT" stop >/dev/null 2>&1 || true
+    stopped=""
+    for attempt in 1 2 3 4 5; do
+        state=$("$R$P_INIT" status 2>/dev/null) || break
+        if printf '%s\n' "$state" | grep -Eq '^nuxk-core is (stopped|not running)([[:space:]]|$)'; then
+            # S99 can remove its pidfile before SIGTERM has completed.
+            if [ -z "$core_pid" ] || ! kill -0 "$core_pid" 2>/dev/null; then
+                stopped=1
+                break
+            fi
+        fi
+        [ "$attempt" = 5 ] || sleep 1
     done
-    dns_detach
+    [ -n "$stopped" ] || die "Core не остановлен: удаление прервано, файлы и настройки сохранены"
+    # The installed Core owns the native cleanup contract. It validates
+    # ownership and persists the resulting Keenetic config before we remove
+    # its adapter or move the state needed to restore device permissions.
+    if [ ! -x "$R$P_BIN" ] || ! "$R$P_BIN" -config "$R$P_CONF" -cleanup-horizon >"$TMP/native-cleanup.log" 2>&1; then
+        [ ! -f "$TMP/native-cleanup.log" ] || cat "$TMP/native-cleanup.log" >&2
+        die "Не удалось очистить объекты Horizon; файлы сохранены. Если установлен старый Core без команды очистки, обновите Horizon перед удалением"
+    fi
     if have ip6tables; then
         ip6tables -w -D FORWARD -j NUXK_V6_DENY 2>/dev/null
         ip6tables -w -F NUXK_V6_DENY 2>/dev/null
@@ -1210,7 +1236,6 @@ mode_uninstall() {
     rm -rf "$R$P_BIN" "$R$P_BIN.prev" "$R$P_PREV" "$R$P_INIT" "$R$P_WEB" "$R$P_LOG"* "$R/opt/var/log/nuxk-core.crash"
     scout_target_ok && rm -f "$R$P_SCOUT"
     ok "агент, веб, SmartDNS и объекты nuxk-* убраны; конфиг и списки — /opt/etc/nuxk.removed"
-    say "Keenetic мог сохранить объекты nuxk-* и DNS nuxk в свою конфигурацию — они уйдут оттуда при следующем сохранении настроек (любое изменение в веб-интерфейсе) или командой: ndmc -c \"system configuration save\""
     if [ "$XRAY_READY" = 1 ]; then
         step "xray (VLESS)"
         tun=$(conf_get PLANE_IFACE_VLESS)
@@ -1275,8 +1300,8 @@ mkdir -p "$R/opt/tmp" 2>/dev/null
 TMP=$(mktemp -d "$R/opt/tmp/nuxk-setup.XXXXXX" 2>/dev/null) || TMP="$R/opt/tmp/nuxk-setup.$$"
 mkdir -p "$TMP" || die "не создать $TMP"
 UPDATING="" FAIL_STATE=""
-HEALTH_WAIT=15
-[ -n "$R" ] && HEALTH_WAIT=${NUXK_TEST_WAIT:-15} # tests don't wait out a dead agent
+HEALTH_WAIT=90
+[ -n "$R" ] && HEALTH_WAIT=${NUXK_TEST_WAIT:-$HEALTH_WAIT} # tests don't wait out a dead agent
 
 # without the network: what's on the router
 case "$MODE" in
@@ -1287,6 +1312,11 @@ status)
 rollback)
     banner "откат"
     mode_rollback
+    exit 0
+    ;;
+uninstall)
+    banner "удаление"
+    mode_uninstall
     exit 0
     ;;
 esac
@@ -1320,5 +1350,4 @@ install) mode_install ;;
 update) mode_update ;;
 nfqws2 | warp | vless | dns) mode_add "$MODE" ;;
 scout) mode_scout ;;
-uninstall) mode_uninstall ;;
 esac

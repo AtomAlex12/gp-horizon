@@ -377,6 +377,7 @@ func nativeConfigLine(line string, inPeer bool) (string, string, bool) {
 type nativeInterfaceStatus struct {
 	running     bool
 	localPublic string
+	global      *bool
 }
 
 func (a *Adapter) nativeStatus(ctx context.Context) (nativeInterfaceStatus, error) {
@@ -389,6 +390,7 @@ func (a *Adapter) nativeStatus(ctx context.Context) (nativeInterfaceStatus, erro
 		ID        string  `json:"id"`
 		Type      string  `json:"type"`
 		State     string  `json:"state"`
+		Global    *bool   `json:"global"`
 		PublicKey *string `json:"public-key"`
 		Wireguard struct {
 			PublicKey *string `json:"public-key"`
@@ -412,6 +414,7 @@ func (a *Adapter) nativeStatus(ctx context.Context) (nativeInterfaceStatus, erro
 		result.localPublic = *localKey
 	}
 	result.running = snapshot.State == "up"
+	result.global = snapshot.Global
 	return result, nil
 }
 
@@ -497,10 +500,6 @@ func (a *Adapter) StageNativeProfile(ctx context.Context, id, protocol string, c
 	if !sameNativeRegistration(target, baseline, status) {
 		return nil, nil, errNativeIdentity
 	}
-	stagedGlobal := baseline.global
-	if a.Provisionable() && stagedGlobal == "" {
-		stagedGlobal = managedGlobalPriority
-	}
 	oldID := a.profileID.Load()
 	attempted := false
 	stage = func() error {
@@ -519,7 +518,7 @@ func (a *Adapter) StageNativeProfile(ctx context.Context, id, protocol string, c
 			return errNativeIdentity
 		}
 		attempted = true
-		if err := a.applyImportedProfile(ctx, config, target, stagedGlobal); err != nil {
+		if err := a.applyImportedProfile(ctx, config, target, baseline.global); err != nil {
 			return err
 		}
 		a.profileID.Store(&id)

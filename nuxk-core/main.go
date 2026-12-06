@@ -63,6 +63,7 @@ func main() {
 		logPath = flag.String("log", "", "log file, rotated in-process at 512 KiB (empty = stderr)")
 		verify  = flag.String("verify", "", "check FILE against FILE.sig, the GP Horizon release signature, and exit (1 = not signed by it)")
 		nfqLock = flag.Bool("nfqws2-lock", false, "run the NFQWS2 adapter under its lifecycle lock")
+		cleanup = flag.Bool("cleanup-horizon", false, "remove the agent's Keenetic settings after stopping the agent")
 	)
 	flag.Parse()
 	if *nfqLock {
@@ -85,6 +86,13 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("%s %s\n", k.Principal, k.Fingerprint())
+		return
+	}
+	if *cleanup {
+		if err := cleanupHorizon(*cfgPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
 
@@ -257,6 +265,7 @@ func main() {
 		}
 		if warpMux != nil && nativeWarp != "" {
 			warpMux.ConfigureNativeRecovery(pm.CheckNativeWarpOwnership)
+			warpMux.ConfigureNativeLifecycle(pm.RunNativeWarpAction)
 		}
 		ctl.PlaneStatus = func() any { return pm.Status() }
 		// nfqws2's probe skips what goes into a tunnel: the person's own
@@ -355,7 +364,17 @@ func main() {
 			}
 			if warpMux.Status().Transport == plane.WarpAWG {
 				intent, err := st.LoadDesired(engine.KindUsque)
-				if err == nil && (intent.Run == nil || *intent.Run) {
+				if err == nil && warpRuntime.native != nil && intent.Run != nil {
+					info, readErr := warpMux.Info(boot)
+					err = readErr
+					if err == nil && info.Running != *intent.Run {
+						action := "stop"
+						if *intent.Run {
+							action = "start"
+						}
+						err = ctl.Action(boot, engine.KindUsque, action)
+					}
+				} else if err == nil && (intent.Run == nil || *intent.Run) {
 					err = ctl.Action(boot, engine.KindUsque, "start")
 				}
 				if err != nil {
