@@ -11,17 +11,25 @@ import (
 	"time"
 )
 
-const managedDescription = "Horizon-WARP-Managed"
+const (
+	managedDescription      = "Horizon-WARP-Managed"
+	managedInternetPriority = 1
+)
 
 var (
 	errNativeOccupied = errors.New("интерфейс WireGuard Keenetic занят другим подключением")
 	errNativeMissing  = errors.New("выберите и примените профиль WARPSCOUT, чтобы создать WireGuard Keenetic")
 	errNativeCleanup  = errors.New("не удалось подтвердить удаление созданного интерфейса WireGuard Keenetic")
+	errNativeWAN      = errors.New("для создания WireGuard Keenetic нужен активный выход в интернет с приоритетом выше WireGuard")
 )
 
 type nativeInterface struct {
-	Type        string `json:"type"`
-	Description string `json:"description"`
+	Type           string `json:"type"`
+	Description    string `json:"description"`
+	Global         bool   `json:"global"`
+	DefaultGateway bool   `json:"defaultgw"`
+	Priority       int    `json:"priority"`
+	Connected      string `json:"connected"`
 }
 
 // NewManaged discovers an already managed interface or reserves an unused ID
@@ -194,6 +202,9 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 		if err := a.confirmVacant(ctx); err != nil {
 			return err
 		}
+		if err := a.checkManagedWANPriority(ctx); err != nil {
+			return err
+		}
 		attempted = true
 		// KeeneticOS rejects description commands until the interface exists.
 		if err := a.writeProfileCommand(ctx, create); err != nil {
@@ -215,9 +226,24 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 			return errNativeSnapshot
 		}
 		marked = true
-		// First import must never opt WireGuard into the router's Internet
-		// connections. Re-apply and verify this after the firmware importer.
-		if err := a.applyImportedProfile(ctx, config, target, ""); err != nil {
+		// Keenetic permits only global interfaces in the Horizon policy.
+		// Set and confirm the lowest priority before loading peer settings.
+		priority := strconv.Itoa(managedInternetPriority)
+		if err := a.Stop(ctx); err != nil {
+			return err
+		}
+		if err := a.writeProfileCommand(ctx, create+" ip global "+priority); err != nil {
+			return errNativeWrite
+		}
+		current, err := a.readNativeProfileSnapshot(ctx, true)
+		if err != nil || current.global != priority {
+			return errNativeSnapshot
+		}
+		// Firmware may change the priority during import.
+		if err := a.applyImportedProfile(ctx, config, target, priority); err != nil {
+			return err
+		}
+		if err := a.checkManagedWANPriority(ctx); err != nil {
 			return err
 		}
 		a.configured.Store(true)
@@ -265,4 +291,27 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 		return nil
 	}
 	return stage, restore
+}
+
+func (a *Adapter) checkManagedWANPriority(ctx context.Context) error {
+	entries, err := a.inventory(ctx)
+	if err != nil {
+		return errNativeWAN
+	}
+	found := false
+	for id, entry := range entries {
+		if !entry.DefaultGateway {
+			continue
+		}
+		if found || strings.EqualFold(id, a.id) || strings.EqualFold(entry.Type, "Wireguard") ||
+			strings.EqualFold(entry.Type, "OpkgTun") || !entry.Global ||
+			entry.Connected != "yes" || entry.Priority <= managedInternetPriority {
+			return errNativeWAN
+		}
+		found = true
+	}
+	if !found {
+		return errNativeWAN
+	}
+	return nil
 }
