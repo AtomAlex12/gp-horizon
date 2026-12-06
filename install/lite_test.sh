@@ -65,7 +65,7 @@ EOF
 #!/bin/sh
 M="$NUXK_ROOT/opt/var/run/nuxk.running"
 case "$1" in
-restart | start) mkdir -p "$(dirname "$M")"; touch "$M"; env | grep '^NUXK_' | grep -v -e '^NUXK_ROOT=' -e '^NUXK_TEST_WAIT=' | sort >"$M.env"; echo "Started nuxk-core" ;;
+restart | start) mkdir -p "$(dirname "$M")"; rm -f "$NUXK_ROOT/opt/var/run/core-health-ready"; touch "$M"; env | grep '^NUXK_' | grep -v -e '^NUXK_ROOT=' -e '^NUXK_TEST_WAIT=' | sort >"$M.env"; echo "Started nuxk-core" ;;
 stop) [ ! -f "$NUXK_ROOT/stop-fails" ] || exit 1; rm -f "$M" "$NUXK_ROOT/opt/var/run/nuxk-core.pid" ;;
 status) [ -f "$M" ] && echo "nuxk-core is running" || echo "nuxk-core is stopped" ;;
 esac
@@ -124,7 +124,24 @@ install) shift; for p in "\$@"; do case "\$p" in --*) continue ;; esac; echo "In
     [ "\$(cat "\$p")" = "fake ipk" ] || exit 1
     echo "usque-keenetic - 0.4.0" >>"$STATE"
     mkdir -p "$NUXK_ROOT/opt/etc/usque" "$NUXK_ROOT/opt/etc/init.d"; echo 'IFACE="opkgtun0"' >"$NUXK_ROOT/opt/etc/usque/usque.conf"
-    printf '#!/bin/sh\n[ "\$1" = info ] && { echo "service.running 1"; echo "tunnel.state connected"; }\ntrue\n' >"$NUXK_ROOT/opt/etc/init.d/S51usque"
+    rm -f "$NUXK_ROOT/opt/etc/usque/not-running"
+    [ "\${TEST_USQUE_INITIAL_DOWN:-}" != 1 ] || touch "$NUXK_ROOT/opt/etc/usque/not-running"
+    cat >"$NUXK_ROOT/opt/etc/init.d/S51usque" <<'USQUEINIT'
+#!/bin/sh
+case "\$1" in
+info)
+    if [ -f "$NUXK_ROOT/opt/etc/usque/not-running" ]; then echo 'service.running 0'
+    else echo 'service.running 1'; fi
+    echo 'tunnel.state connected'
+    ;;
+start)
+    echo start >>"$ROOT/usque-starts"
+    [ -f "$NUXK_ROOT/opt/var/run/core-health-ready" ] || { echo before-health >>"$ROOT/usque-starts"; exit 1; }
+    [ "\${TEST_USQUE_RETRY_FAIL:-}" != 1 ] || exit 1
+    rm -f "$NUXK_ROOT/opt/etc/usque/not-running"
+    ;;
+esac
+USQUEINIT
     chmod +x "$NUXK_ROOT/opt/etc/init.d/S51usque"; continue ;;
   nfqws2-keenetic)
     wget -q -O "$ROOT/package-download" https://test.invalid/nfqws2 || exit 1
@@ -182,6 +199,7 @@ case "\$*" in
     if [ -n "\${TEST_HEALTH_DELAY:-}" ]; then
         [ "\$(cat "$ROOT/health-clock")" -ge "\$TEST_HEALTH_DELAY" ] || exit 7
     fi
+    touch "$NUXK_ROOT/opt/var/run/core-health-ready"
     echo '{"status":"ok"}'; exit 0 ;;
 *:79/rci/*) echo "\$*" >>"$ROOT/rci.log"; echo '{}'; exit 0 ;;
 */warpscout-*) echo requested >>"$ROOT/scout-downloads" ;;
@@ -229,6 +247,33 @@ SCOUT=$(f /opt/libexec/nuxk/warpscout)
 scout_version() { if [ -x "$SCOUT" ]; then "$SCOUT" version; else echo absent; fi; }
 : >"$ROOT/scout-downloads"
 scout_downloads() { has "$ROOT/scout-downloads" requested; }
+
+usque_retry_regressions() {
+    # Earlier rollback scenarios deliberately retain a newer installed shell.
+    # Move this block to one matching signed release before invoking it.
+    release 0.3.10
+    mkdir -p "$ROOT/ndm"
+    echo usque >"$ROOT/ndm/OpkgTun0"
+    : >"$ROOT/usque-starts"
+    rm -f "$(f /opt/etc/init.d/S51usque)"
+    TEST_USQUE_INITIAL_DOWN=1 lite --yes --with-warp || { cat "$ROOT/out"; return 1; }
+    check "with-warp retries initial registration once after Core health" "$(cat "$ROOT/usque-starts")" "start"
+    check "with-warp retry starts the tunnel" "$("$(f /opt/etc/init.d/S51usque)" info | head -n 1)" "service.running 1"
+    check "with-warp removes the premature manual restart advice" "$(has "$ROOT/out" 'после запуска nuxk нажмите')" "0"
+    : >"$ROOT/usque-starts"
+    rm -f "$(f /opt/etc/init.d/S51usque)"
+    lite --yes --with-warp || { cat "$ROOT/out"; return 1; }
+    check "with-warp leaves a running new USQUE alone" "$(wc -l <"$ROOT/usque-starts" | tr -d ' ')" "0"
+    rm -f "$(f /opt/etc/init.d/S51usque)"
+    TEST_USQUE_INITIAL_DOWN=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
+    check "warp command retries once after Core health" "$(cat "$ROOT/usque-starts")" "start"
+    : >"$ROOT/usque-starts"
+    rm -f "$(f /opt/etc/init.d/S51usque)"
+    TEST_USQUE_INITIAL_DOWN=1 TEST_USQUE_RETRY_FAIL=1 $SH "$(f /opt/bin/nuxk)" warp --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; return 1; }
+    check "failed post-health retry is not repeated in a loop" "$(cat "$ROOT/usque-starts")" "start"
+    check "failed post-health retry is reported in the final summary" "$(has "$ROOT/out" 'WARP не запущен после повторной попытки')" "1"
+    rm -f "$(f /opt/etc/usque/not-running)"
+}
 
 lifecycle_regressions() {
     # The real Hopper needed 21 seconds before healthz became available.
@@ -310,6 +355,7 @@ STUCK_PID=""
 [ ! -x "$(f /opt/etc/init.d/S99nuxk-core)" ] || "$(f /opt/etc/init.d/S99nuxk-core)" start >/dev/null
 if [ "${LITE_TEST_STOP_ONLY:-}" = 1 ]; then exit "$fail"; fi
 if [ "${LITE_TEST_LIFECYCLE_ONLY:-}" = 1 ]; then lifecycle_regressions; exit "$fail"; fi
+if [ "${LITE_TEST_USQUE_ONLY:-}" = 1 ]; then usque_retry_regressions; exit "$fail"; fi
 
 # 3. again: nothing to do — but a router set up before this installer gets
 # the nuxk command; the agent now there checks the release's signature
@@ -576,6 +622,7 @@ done
 TEST_KOS=5.02.C.0.0-2 nuxk scout --yes || { cat "$ROOT/out"; exit 1; }
 check "Hopper firmware: direct Scout install succeeds" "$(scout_version)" "0.17.0"
 
+usque_retry_regressions
 lifecycle_regressions
 
 [ "$fail" = 0 ] && echo "all lite installer tests passed"

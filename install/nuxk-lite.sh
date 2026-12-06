@@ -606,6 +606,7 @@ do_usque() {
     # postinst: picks a free opkgtun, creates the ndm interface, saves the
     # router's config, starts the service (the first start registers with WARP)
     run "opkg install --force-reinstall '$TMP/usque-keenetic-$ARCH.ipk'" || die "usque-keenetic не установился"
+    USQUE_INSTALLED=1
     survey
     [ "$USQUE_READY" = 1 ] || die "usque установлен, но S51usque не отвечает на info — посмотрите /opt/var/log/usque.log"
     if [ "$USQUE_NOIF" = 1 ]; then
@@ -613,10 +614,23 @@ do_usque() {
     else
         ok "WARP · интерфейс ${USQUE_IFACE:-?}"
     fi
-    "$R$P_USQUE" info 2>/dev/null | grep -q '^service.running 1' ||
-        warn "usque пока не запущен (часто — не прошла регистрация в WARP): после запуска nuxk нажмите «Рестарт» у WARP в панели"
     wire "ENGINE_USQUE" "$P_USQUE"
     [ -n "$USQUE_IFACE" ] && wire "PLANE_IFACE_WARP" "$USQUE_IFACE"
+    return 0
+}
+
+retry_usque_after_core() {
+    [ "$USQUE_INSTALLED" = 1 ] || return 0
+    USQUE_INSTALLED=""
+    [ -n "$USQUE_IFACE" ] && have ndmc && nd -c "show interface $USQUE_IFACE" >/dev/null 2>&1 || return 0
+    "$R$P_USQUE" info 2>/dev/null | grep -q '^service.running 1' && return 0
+    note "Повторно запускаю WARP после готовности Horizon"
+    "$R$P_USQUE" start >/dev/null 2>&1 || true
+    if "$R$P_USQUE" info 2>/dev/null | grep -q '^service.running 1'; then
+        ok "WARP запущен"
+    else
+        USQUE_RETRY_WARNING="WARP не запущен после повторной попытки; посмотрите /opt/var/log/usque.log"
+    fi
     return 0
 }
 
@@ -820,6 +834,7 @@ do_start() {
     report running "Перезапускаю агент и проверяю, что он отвечает"
     if run "env $AGENT_ENV '$R$P_INIT' restart" && healthy; then
         ok "nuxk-core отвечает на http://$host:${port:-4141}"
+        retry_usque_after_core
         return 0
     fi
     tail -n 15 "$R$P_LOG" 2>/dev/null | while IFS= read -r l; do printf '      %s│ %s%s\n' "$D" "$l" "$N"; done
@@ -856,8 +871,9 @@ finish() {
     # what was skipped is said last — and to the panel, next to «done»
     [ -n "$SKIPPED" ] && warn "$SKIPPED — повторить: nuxk vless"
     [ -n "$SCOUT_SKIPPED" ] && warn "$SCOUT_SKIPPED"
+    [ -n "$USQUE_RETRY_WARNING" ] && warn "$USQUE_RETRY_WARNING"
     printf '\n'
-    report done "${DONE_MSG:-GP Horizon $VERSION работает}${SKIPPED:+ · $SKIPPED}${SCOUT_SKIPPED:+ · $SCOUT_SKIPPED}"
+    report done "${DONE_MSG:-GP Horizon $VERSION работает}${SKIPPED:+ · $SKIPPED}${SCOUT_SKIPPED:+ · $SCOUT_SKIPPED}${USQUE_RETRY_WARNING:+ · $USQUE_RETRY_WARNING}"
 }
 
 mode_install() {
@@ -1276,6 +1292,7 @@ self_update() {
 MODE=""
 WITH_WARP="" WITH_VLESS="" XRAY_SOFT="" SKIPPED=""
 SCOUT_REPLACE="" SCOUT_ADD="" SCOUT_SKIPPED=""
+USQUE_INSTALLED="" USQUE_RETRY_WARNING=""
 for a in "$@"; do
     case "$a" in
     --yes | -y) YES=1 ;;
