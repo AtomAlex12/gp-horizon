@@ -7,9 +7,201 @@ fn_has_session() {
     return 1
 }
 
+# Registration precedes the tunnel and its traffic has no client policy mark.
+# Reuse the live NFQWS2 queue only for this router's API TLS connections.
+fn_registration_iptables() { iptables -w -t mangle "$@"; }
+
+fn_registration_hook() {
+    local direction="$1" operation="$2" position="$3" address="$4"
+    if [ "$direction" = out ]; then
+        fn_registration_iptables "$operation" nfqws_post ${position:+$position} \
+            -o "$usq_wan" -s "$usq_source/32" -d "$address/32" -p tcp \
+            --dport 443 -m conntrack --ctdir ORIGINAL -g "$usq_out"
+    else
+        fn_registration_iptables "$operation" nfqws_pre ${position:+$position} \
+            -i "$usq_wan" -s "$address/32" -d "$usq_source/32" -p tcp \
+            --sport 443 -m conntrack --ctdir REPLY --ctorigsrc "$usq_source/32" -g "$usq_in"
+    fi
+}
+
+fn_registration_prepare() {
+    local address route default_wan queues
+    usq_addresses=$(nslookup api.cloudflareclient.com 127.0.0.1 2>/dev/null | awk '
+        /^Name:/ { answer=1; next }
+        answer { for(i=1;i<=NF;i++) if($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {
+            split($i,a,"."); valid=1
+            for(n=1;n<=4;n++) if(a[n]>255) valid=0
+            if(valid) print $i
+        }}' | sort -u)
+    set -- $usq_addresses
+    [ "$#" -gt 0 ] && [ "$#" -le 8 ] || return 1
+    default_wan=$(ip -4 route show default 2>/dev/null | awk '
+        $1=="default" {for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}' | sort -u)
+    [ -n "$default_wan" ] || return 1
+    route=$(ip -4 route get "$1" 2>/dev/null) || return 1
+    usq_wan=$(printf '%s\n' "$route" | awk '{for(i=1;i<NF;i++) if($i=="dev") {print $(i+1);exit}}')
+    usq_source=$(printf '%s\n' "$route" | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1);exit}}')
+    [ "$usq_wan" = "$default_wan" ] && [ -n "$usq_source" ] || return 1
+    for address in $usq_addresses; do
+        route=$(ip -4 route get "$address" 2>/dev/null) || return 1
+        [ "$(printf '%s\n' "$route" | awk '{for(i=1;i<NF;i++) if($i=="dev") {print $(i+1);exit}}')" = "$usq_wan" ] || return 1
+        [ "$(printf '%s\n' "$route" | awk '{for(i=1;i<NF;i++) if($i=="src") {print $(i+1);exit}}')" = "$usq_source" ] || return 1
+    done
+    queues=$(fn_registration_iptables -S nfqws_post 2>/dev/null | awk -v wan="$usq_wan" '
+        {dev="";tcp=0;port=0;q="";target=""
+         for(i=1;i<NF;i++) {
+             if($i=="-o") dev=$(i+1)
+             if($i=="-p" && $(i+1)=="tcp") tcp=1
+             if(($i=="--dports" || $i=="--dport") && ("," $(i+1) ",") ~ /,443,/) port=1
+             if($i=="-j") target=$(i+1)
+             if($i=="--queue-num") q=$(i+1)
+         }
+         if(dev==wan && tcp && port && target=="NFQUEUE" && q ~ /^[0-9]+$/ && q<=65535) print q
+        }' | sort -u)
+    set -- $queues
+    [ "$#" = 1 ] || return 1
+    usq_queue=$1
+    cat /proc/net/netfilter/nfnetlink_queue 2>/dev/null | \
+        awk -v q="$usq_queue" '$1==q {found=1} END {exit !found}' || return 1
+    fn_registration_iptables -S nfqws_pre >/dev/null 2>&1 || return 1
+    if fn_registration_iptables -S "$usq_out" >/dev/null 2>&1 ||
+        fn_registration_iptables -S "$usq_in" >/dev/null 2>&1; then
+        return 1
+    fi
+    fn_registration_iptables -N "$usq_out" || return 1
+    usq_out_created=1
+    fn_registration_iptables -N "$usq_in" || return 1
+    usq_in_created=1
+    fn_registration_iptables -A "$usq_out" -m mark --mark 0x40000000/0x40000000 -j RETURN || return 1
+    fn_registration_iptables -A "$usq_out" -m connbytes --connbytes 1:64 --connbytes-mode packets \
+        --connbytes-dir original -j NFQUEUE --queue-num "$usq_queue" --queue-bypass || return 1
+    fn_registration_iptables -A "$usq_out" -j RETURN || return 1
+    fn_registration_iptables -A "$usq_in" -m mark --mark 0x40000000/0x40000000 -j RETURN || return 1
+    fn_registration_iptables -A "$usq_in" -m connbytes --connbytes 1:15 --connbytes-mode packets \
+        --connbytes-dir reply -j NFQUEUE --queue-num "$usq_queue" --queue-bypass || return 1
+    fn_registration_iptables -A "$usq_in" -j RETURN || return 1
+    for address in $usq_addresses; do
+        # goto/RETURN skips the rest of the stock chain: no second queue and
+        # no non-policy connmark exclusion before the reciprocal reply hook.
+        fn_registration_hook in -I 1 "$address" || return 1
+        fn_registration_hook out -I 1 "$address" || return 1
+    done
+}
+
+fn_registration_cleanup() {
+    local attempt address direction chain created check_rc complete
+    [ "$usq_out_created" = 1 ] || [ "$usq_in_created" = 1 ] || return 0
+    for attempt in 1 2 3; do
+        complete=1
+        for address in $usq_addresses; do
+            for direction in out in; do
+                if fn_registration_hook "$direction" -C '' "$address" >/dev/null 2>&1; then
+                    fn_registration_hook "$direction" -D '' "$address" >/dev/null 2>&1 || complete=0
+                else
+                    check_rc=$?
+                    [ "$check_rc" = 1 ] || complete=0
+                fi
+            done
+        done
+        # Retain referenced chains if a hook could not be removed.
+        if [ "$complete" = 1 ]; then
+            for direction in out in; do
+                if [ "$direction" = out ]; then chain=$usq_out; created=$usq_out_created
+                else chain=$usq_in; created=$usq_in_created; fi
+                [ "$created" = 1 ] || continue
+                if fn_registration_iptables -S "$chain" >/dev/null 2>&1; then
+                    fn_registration_iptables -F "$chain" >/dev/null 2>&1 &&
+                        fn_registration_iptables -X "$chain" >/dev/null 2>&1 || complete=0
+                fi
+            done
+        fi
+        [ "$complete" = 1 ] && return 0
+    done
+    echo "WARP registration: temporary firewall cleanup failed" >&2
+    return 1
+}
+
+fn_registration_exit() {
+    local result="$1"
+    trap - 0
+    trap '' HUP INT TERM
+    fn_registration_cleanup || result=1
+    [ -z "$old_traps" ] || eval "$old_traps"
+    umask "$old_umask"
+    exit "$result"
+}
+
+fn_registration_signal() {
+    local result="$1"
+    trap '' HUP INT TERM
+    if [ -n "$usq_child" ]; then
+        kill -TERM "$usq_child" 2>/dev/null || true
+        # A registration child must not outlive the temporary packet hooks,
+        # even if it catches TERM while blocked in the API handshake.
+        kill -KILL "$usq_child" 2>/dev/null || true
+        wait "$usq_child" 2>/dev/null || true
+    fi
+    # Restore the caller BEFORE exiting a signal handler. Restoring an EXIT
+    # trap from inside another EXIT trap would not run it in BusyBox ash.
+    fn_registration_cleanup || result=1
+    trap - 0 HUP INT TERM
+    [ -z "$old_traps" ] || eval "$old_traps"
+    umask "$old_umask"
+    exit "$result"
+}
+
 fn_create_session() {
+    local usq_addresses="" usq_wan="" usq_source="" usq_queue=""
+    local usq_out="usque_api_o_$$" usq_in="usque_api_i_$$"
+    local usq_out_created=0 usq_in_created=0 usq_child="" result=0 old_umask old_traps usq_traps_file
+    old_umask=$(umask)
+    umask 077
+    # dash resets inherited traps inside $(trap); capture in THIS shell.
+    # The snapshot is private and removed before any bootstrap trap or rule.
+    usq_traps_file=$(mktemp "${TMPDIR:-/tmp}/usque-register-traps.XXXXXX") || {
+        umask "$old_umask"
+        echo "WARP registration: cannot preserve shell traps" >&2
+        return 1
+    }
+    if ! trap >"$usq_traps_file" || ! old_traps=$(cat "$usq_traps_file"); then
+        rm -f "$usq_traps_file"
+        umask "$old_umask"
+        echo "WARP registration: cannot preserve shell traps" >&2
+        return 1
+    fi
+    if ! rm -f "$usq_traps_file"; then
+        umask "$old_umask"
+        echo "WARP registration: cannot remove shell trap snapshot" >&2
+        return 1
+    fi
+    trap 'fn_registration_exit $?' 0
+    trap 'fn_registration_signal 129' HUP
+    trap 'fn_registration_signal 130' INT
+    trap 'fn_registration_signal 143' TERM
     echo "Register a new client and enroll a device key"
-    $USQUE_BIN register --accept-tos --config "$SESSION_FILE"
+    if ! fn_has_session; then
+        if ! fn_registration_prepare >/dev/null 2>&1; then
+            # Missing tools, WAN, or queue retain the original direct path.
+            # A partial setup is always removed before trying registration.
+            if ! fn_registration_cleanup; then
+                result=1
+            fi
+        fi
+    fi
+    if [ "$result" = 0 ]; then
+        # Never pass account/device material from upstream stdout/stderr to
+        # the caller's terminal, package log, or a persistent diagnostic log.
+        "$USQUE_BIN" register --accept-tos --config "$SESSION_FILE" >/dev/null 2>&1 &
+        usq_child=$!
+        wait "$usq_child" || result=$?
+        usq_child=""
+        [ "$result" = 0 ] || echo "WARP registration failed (usque exit $result)" >&2
+    fi
+    fn_registration_cleanup || result=1
+    trap - 0 HUP INT TERM
+    [ -z "$old_traps" ] || eval "$old_traps"
+    umask "$old_umask"
+    return "$result"
 }
 
 fn_remove_session() {

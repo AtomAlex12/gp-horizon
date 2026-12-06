@@ -840,6 +840,10 @@ func (b *Backend) horizonDNSRecords(ctx context.Context, endpoints map[string]bo
 	if err != nil {
 		return nil, err
 	}
+	return horizonDNSRecordSet(servers, endpoints, home, requireScoped)
+}
+
+func horizonDNSRecordSet(servers []dnsServer, endpoints map[string]bool, home string, requireScoped bool) (map[dnsRegistration]bool, error) {
 	records := make(map[dnsRegistration]bool)
 	for _, server := range servers {
 		endpoint := server.endpoint()

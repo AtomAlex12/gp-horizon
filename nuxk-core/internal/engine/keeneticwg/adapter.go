@@ -106,6 +106,7 @@ func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 		return info, errors.New("выбранный интерфейс WireGuard не найден в KeeneticOS")
 	}
 	info.Running = state == "up"
+	info.Detail["native_admin_state"] = state
 	for _, counter := range []string{"rx_bytes", "tx_bytes"} {
 		data, err := os.ReadFile(filepath.Join("/sys/class/net", a.device, "statistics", counter))
 		value := strings.TrimSpace(string(data))
@@ -128,6 +129,17 @@ func (a *Adapter) Preflight(ctx context.Context) error {
 	return err
 }
 
+// nativeReadbackError means the command was accepted and its result could
+// not be read. Callers must verify the requested administrative state.
+type nativeReadbackError struct {
+	cause   error
+	enabled bool
+}
+
+func (e nativeReadbackError) Error() string                { return e.cause.Error() }
+func (e nativeReadbackError) Unwrap() error                { return e.cause }
+func (e nativeReadbackError) NativeStateUnconfirmed() bool { return e.enabled }
+
 func (a *Adapter) set(ctx context.Context, enabled bool) error {
 	if enabled && !a.ProfileConfigured() {
 		return errNativeMissing
@@ -144,10 +156,13 @@ func (a *Adapter) set(ctx context.Context, enabled bool) error {
 		return err
 	}
 	info, err = a.Info(ctx)
-	if err == nil && info.Running != enabled {
+	if err != nil {
+		return nativeReadbackError{cause: err, enabled: enabled}
+	}
+	if info.Running != enabled {
 		return errors.New("KeeneticOS не изменил состояние WireGuard")
 	}
-	return err
+	return nil
 }
 
 func (a *Adapter) Start(ctx context.Context) error { return a.set(ctx, true) }
@@ -174,6 +189,8 @@ func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) ||
 			(errors.As(err, &exit) && (exit.ExitCode() == 126 || exit.ExitCode() == 127)) {
 			p.Reason = "curl-unavailable"
+		} else {
+			a.addNativeGlobal(ctx, p.Detail)
 		}
 		return p, nil
 	}
@@ -197,8 +214,16 @@ func (a *Adapter) Probe(ctx context.Context, _ []string) (engine.Probe, error) {
 		p.EgressIP = address.String()
 	case !address.IsValid():
 		p.Reason = "no-response"
+		a.addNativeGlobal(ctx, p.Detail)
 	default:
 		p.Reason = "warp-off"
 	}
 	return p, nil
+}
+
+func (a *Adapter) addNativeGlobal(ctx context.Context, detail map[string]string) {
+	status, err := a.nativeStatus(ctx)
+	if err == nil && status.global != nil {
+		detail["native_global"] = strconv.FormatBool(*status.global)
+	}
 }

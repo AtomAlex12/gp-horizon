@@ -71,7 +71,7 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 	}{
 		{name: "explicit without priority"},
 		{name: "explicit with priority", baseline: "    ip global 77\n", staged: "    ip global 77\n"},
-		{name: "legacy managed without priority", managed: true, staged: "    ip global 1\n"},
+		{name: "managed with internet access disabled", managed: true},
 		{name: "managed with priority", managed: true, baseline: "    ip global 77\n", staged: "    ip global 77\n"},
 		{name: "lost response", failure: "lost response"},
 		{name: "missing address and peer", failure: "missing address and peer"},

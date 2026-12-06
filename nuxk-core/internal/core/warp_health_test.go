@@ -56,6 +56,42 @@ func TestRegisteredWARPActionKeepsRunIntentWithLifecycle(t *testing.T) {
 	}
 }
 
+type nativeWARPStatusEngine struct{ *fakeEngine }
+
+func (e nativeWARPStatusEngine) NativeInterface() string { return "Wireguard0" }
+
+func (e nativeWARPStatusEngine) Info(ctx context.Context) (engine.Info, error) {
+	info, err := e.fakeEngine.Info(ctx)
+	admin := "down"
+	if info.Running {
+		admin = "up"
+	}
+	info.Detail = map[string]string{"native_admin_state": admin}
+	return info, err
+}
+
+func TestWARPReconcilePublishesNativeToggleWithoutUndoingIt(t *testing.T) {
+	native := nativeWARPStatusEngine{&fakeEngine{kind: engine.KindUsque, running: true}}
+	mux := warp.New(&fakeEngine{kind: engine.KindUsque}, native, plane.WarpAWG)
+	c, store := newTestController(t, mux)
+	mux.ConfigureNativeRunIntent(store)
+	if err := c.Action(t.Context(), engine.KindUsque, "start"); err != nil {
+		t.Fatal(err)
+	}
+	for _, running := range []bool{false, true} {
+		native.running = running
+		c.tick(t.Context(), false)
+		status := c.Hub.Get().Engines[0]
+		if status.Running != running || status.WantRun == nil || *status.WantRun != running {
+			t.Fatalf("native state=%v, status=%+v", running, status)
+		}
+		c.tick(t.Context(), false)
+	}
+	if native.count("stop") != 0 || native.count("start") != 1 {
+		t.Fatalf("reconcile changed a native toggle: %v", native.calls)
+	}
+}
+
 func TestWARPOlderInfoCannotHideNewRunManualProbe(t *testing.T) {
 	transport := &warpStatusEngine{fakeEngine: &fakeEngine{kind: engine.KindUsque}, generation: "1"}
 	transport.probe = &engine.Probe{Reason: "no-response", Detail: map[string]string{"transport": "amneziawg", "warp_generation": "1"}}

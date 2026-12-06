@@ -270,7 +270,12 @@ cat > "$NUXK_NDMC" <<'EOF'
 d="$SCOPE_TEST_ROOT"
 case "$2" in
     'show running-config')
-        printf 'interface ISP\n    ip global 700\n!\nip hotspot\n    host b8:27:eb:07:b6:b6 conform\n'
+        if [ -f "$d/wan-config" ]; then
+            cat "$d/wan-config"
+        else
+            printf 'interface ISP\n    ip global 700\n'
+        fi
+        printf '!\nip hotspot\n    host b8:27:eb:07:b6:b6 conform\n'
         if [ -f "$d/managed-tunnels" ]; then
             printf '!\ninterface OpkgTun0\n    description usque\n    ip global auto\n!\ninterface OpkgTun1\n    ip global auto\n    description nuxk-vless\n!\ninterface Wireguard2\n    description Horizon-WARP-Managed\n    ip global auto\n'
         fi
@@ -278,13 +283,23 @@ case "$2" in
             printf '!\ninterface OpkgTun3\n    description site-uplink\n    ip global auto\n'
         fi
         if [ -f "$d/managed" ]; then
-            printf '!\nip policy PolicyNuxk\n    description %s\n    permit global ISP\n' "$(cat "$d/policy-name")"
+            permit=ISP
+            [ ! -f "$d/wan-permit" ] || permit=$(cat "$d/wan-permit")
+            printf '!\nip policy PolicyNuxk\n    description %s\n    permit global %s\n' "$(cat "$d/policy-name")" "$permit"
             [ ! -f "$d/managed-tunnels" ] || printf '    no permit global OpkgTun0\n    no permit global OpkgTun1\n'
             [ ! -f "$d/scoped-route" ] || printf '    permit global OpkgTun0\n    dns-proxy route object-group nuxk-warp OpkgTun0 auto\n'
         fi
         ;;
-    'show ip route') printf '0.0.0.0/0 192.0.2.1 ISP U 1000\n' ;;
-    'show ipv6 route') ;;
+    'show ip route')
+        if [ -f "$d/wan-routes" ]; then
+            cat "$d/wan-routes"
+        else
+            printf '0.0.0.0/0 192.0.2.1 ISP U 1000\n'
+        fi
+        ;;
+    'show ipv6 route')
+        if [ -f "$d/wan-routes6" ]; then cat "$d/wan-routes6"; fi
+        ;;
     'show ip policy')
         [ ! -f "$d/managed" ] || printf 'policy, description = %s:\n     mark: d\n' "$(cat "$d/policy-name")"
         [ ! -f "$d/foreign" ] || printf 'policy, description = User policy:\n     mark: e\n'
@@ -361,6 +376,46 @@ chmod +x "$ROOT/scope-bin/iptables"
 BEFORE_SCOPE_PATH="$PATH"
 export PATH="$ROOT/scope-bin:$PATH"
 scope() { printf '%s\n%s\n' "$1" "${2:-}" | sh "$SHIM" apply-device-scope; }
+check_horizon() { printf 'selected\n%s\n' "$mac_a" | sh "$SHIM" check-horizon-scope; }
+reject_horizon() {
+    if check_horizon >"$ROOT/out" 2>"$ROOT/err"; then
+        check "$1" "exit 0" "exit 1"
+    else
+        check "$1" "$(grep -c "$2" "$ROOT/err")" "1"
+    fi
+}
+printf 'interface PPPoE0\n    ip global 700\n' >"$ROOT/wan-config"
+printf '0.0.0.0/0 0.0.0.0 PPPoE0 U 1000\n' >"$ROOT/wan-routes"
+check "active PPPoE WAN without a next hop supports Horizon" "$(check_horizon)" "checked"
+printf '0.0.0.0/0 0.0.0.0 PPPoE0 ! 1000\n' >"$ROOT/wan-routes"
+reject_horizon "scope rejects an unusable PPPoE default route" "один обычный WAN"
+
+printf 'interface WifiMaster1/WifiStation0\n    ip global 700\n' >"$ROOT/wan-config"
+printf '0.0.0.0/0 192.0.2.1 WifiMaster1/WifiStation0 U 1000\n' >"$ROOT/wan-routes"
+check "scope accepts a WAN with a hierarchical interface name" "$(check_horizon)" "checked"
+printf '    rename Uplink\n' >>"$ROOT/wan-config"
+check "scope matches a full route interface name to its configured alias" "$(check_horizon)" "checked"
+printf '0.0.0.0/0 192.0.2.1 Uplink U 1000\n' >"$ROOT/wan-routes"
+check "scope accepts a route using the renamed WAN" "$(check_horizon)" "checked"
+
+rm "$ROOT/wan-config"
+printf '0.0.0.0/0 192.168.1.1 ISP U 1000\n' >"$ROOT/wan-routes"
+check "active gateway WAN supports Horizon" "$(check_horizon)" "checked"
+printf '::/0 fe80::1 ISP U 1000\n' >"$ROOT/wan-routes6"
+reject_horizon "scope still rejects a global IPv6 default" "глобальным IPv6"
+rm "$ROOT/wan-routes6"
+printf 'interface ISP\n    ip global 700\n!\ninterface Backup\n    ip global 600\n' >"$ROOT/wan-config"
+reject_horizon "scope still rejects a second global WAN with no default route" "один глобальный WAN"
+rm "$ROOT/wan-config"
+printf '0.0.0.0/0 192.0.2.1 ISP U 1100\n' >>"$ROOT/wan-routes"
+reject_horizon "scope rejects multiple default routes" "один обычный WAN"
+printf '0.0.0.0/0 192.0.2.1 Home U 1000\n' >"$ROOT/wan-routes"
+reject_horizon "scope rejects a default through an interface outside the global WAN" "один глобальный WAN"
+printf '0.0.0.0/0 192.0.2.1 ISP U! 1000\n' >"$ROOT/wan-routes"
+reject_horizon "scope rejects a rejecting default with a nonzero gateway" "один обычный WAN"
+printf '0.0.0.0/0 192.0.2.999 ISP U 1000\n' >"$ROOT/wan-routes"
+reject_horizon "scope rejects a malformed default gateway" "один обычный WAN"
+rm "$ROOT/wan-routes"
 touch "$ROOT/foreign"
 if scope selected "$mac_a" >"$ROOT/out" 2>"$ROOT/err"; then
     check "scope rejects foreign PBR" "exit 0" "exit 1"
@@ -435,6 +490,14 @@ check "native membership is the set of processed clients" "$(sh "$SHIM" read-hor
 touch "$ROOT/scoped-route"
 check "an empty included group keeps the Horizon policy" "$(printf 'selected\n\n' | sh "$SHIM" apply-horizon-scope)" "applied"
 check "empty native selection is active" "$(sh "$SHIM" read-horizon-selection)" "configured"
+printf 'interface GigabitEthernet0/Vlan2\n    rename ISP\n    ip global 700\n' >"$ROOT/wan-config"
+printf '0.0.0.0/0 192.0.2.1 GigabitEthernet0/Vlan2 U 1000\n' >"$ROOT/wan-routes"
+check "apply preserves a policy referring to the WAN by alias" "$(printf 'selected\n\n' | sh "$SHIM" apply-horizon-scope)" "applied"
+printf 'GigabitEthernet0/Vlan2\n' >"$ROOT/wan-permit"
+check "scope recognizes the full name in the existing policy" "$(check_horizon)" "checked"
+printf 'OtherUplink\n' >"$ROOT/wan-permit"
+reject_horizon "scope rejects a policy pointing at a different uplink" "изменена вне Horizon"
+rm "$ROOT/wan-config" "$ROOT/wan-routes" "$ROOT/wan-permit"
 unset NUXK_NDMC SCOPE_TEST_ROOT
 export PATH="$BEFORE_SCOPE_PATH"
 

@@ -101,6 +101,9 @@ func switchTransport(ctx context.Context, old, next engine.Engine, h switchHooks
 		return rollback(fmt.Errorf("проверка нового WARP: %w", err))
 	}
 	if !probe.OK {
+		if probe.Detail["native_global"] == "false" {
+			return rollback(fmt.Errorf("новый WARP не прошёл проверку: %s. В Keenetic флажок «Использовать для выхода в интернет» снят", probe.Reason))
+		}
 		return rollback(fmt.Errorf("новый WARP не прошёл проверку: %s", probe.Reason))
 	}
 	if err := h.bind(ctx); err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ type fakeEnd struct {
 	stuck    bool
 	startErr error
 	stopErr  error
+	probe    engine.Probe
 }
 
 func (e *fakeEnd) Kind() engine.Kind { return engine.KindUsque }
@@ -55,7 +57,9 @@ func TestSwitchRecoversWhenCandidateNeverStarted(t *testing.T) {
 func (e *fakeEnd) Restart(context.Context) error { return errors.New("unexpected restart") }
 func (e *fakeEnd) Probe(context.Context, []string) (engine.Probe, error) {
 	*e.log = append(*e.log, "probe:"+e.kind)
-	return engine.Probe{OK: !e.bad}, nil
+	p := e.probe
+	p.OK = !e.bad
+	return p, nil
 }
 func (e *fakeEnd) ApplyRouting(context.Context, engine.Routing) error { return nil }
 
@@ -93,11 +97,14 @@ func TestSwitchRestoresProfileBeforeRestart(t *testing.T) {
 }
 
 func TestSwitchRollsBackOnFailedProbeOrCommit(t *testing.T) {
-	for _, step := range []string{"probe", "commit"} {
+	for _, step := range []string{"probe", "probe with native internet off", "commit"} {
 		t.Run(step, func(t *testing.T) {
 			var log []string
 			old := &fakeEnd{kind: "usque", log: &log, up: true}
-			next := &fakeEnd{kind: "awg", log: &log, bad: step == "probe"}
+			next := &fakeEnd{kind: "awg", log: &log, bad: step != "commit"}
+			if step == "probe with native internet off" {
+				next.probe = engine.Probe{Reason: "no-response", Detail: map[string]string{"native_global": "false"}}
+			}
 			err := switchTransport(context.Background(), old, next, switchHooks{
 				prepare: func(context.Context) error { return nil },
 				bind:    func(context.Context) error { return nil },
@@ -109,7 +116,7 @@ func TestSwitchRollsBackOnFailedProbeOrCommit(t *testing.T) {
 					return nil
 				},
 				commit: func() error {
-					if step == "probe" {
+					if step != "commit" {
 						t.Fatal("commit after failed probe")
 					}
 					return errors.New("read-only flash")
@@ -118,6 +125,10 @@ func TestSwitchRollsBackOnFailedProbeOrCommit(t *testing.T) {
 			want := []string{"stop:usque", "start:awg", "probe:awg", "stop:awg", "start:usque", "restore"}
 			if err == nil || !reflect.DeepEqual(log, want) {
 				t.Fatalf("got %v (%v), want %v", log, err, want)
+			}
+			if step == "probe with native internet off" &&
+				(!strings.Contains(err.Error(), "no-response") || !strings.Contains(err.Error(), "«Использовать для выхода в интернет» снят")) {
+				t.Fatalf("probe failure did not report the separate native setting: %v", err)
 			}
 		})
 	}

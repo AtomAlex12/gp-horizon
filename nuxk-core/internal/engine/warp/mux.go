@@ -74,6 +74,9 @@ type Mux struct {
 	generation    uint64
 	changing      bool
 	checkNative   func(context.Context) error
+	nativeAction  func(context.Context, func(context.Context) (bool, error)) error
+	nativeRetry   bool
+	nativeConfirm bool
 	runIntent     *state.Store
 	profileChecks map[string]ProfileCheck
 }
@@ -95,7 +98,13 @@ func (m *Mux) ConfigureNativeRecovery(check func(context.Context) error) {
 	m.checkNative = check
 }
 
-// ConfigureNativeRunIntent connects native profile application to controller run state.
+// ConfigureNativeLifecycle serializes and persists standalone native actions
+// with the router's other configuration changes.
+func (m *Mux) ConfigureNativeLifecycle(run func(context.Context, func(context.Context) (bool, error)) error) {
+	m.nativeAction = run
+}
+
+// ConfigureNativeRunIntent connects native lifecycle and profile changes to controller run state.
 func (m *Mux) ConfigureNativeRunIntent(store *state.Store) {
 	m.runIntent = store
 }
@@ -183,30 +192,33 @@ func (m *Mux) Start(ctx context.Context) error {
 func (m *Mux) Recover(ctx context.Context) error {
 	m.action.Lock()
 	defer m.action.Unlock()
-	return m.stopInactive(ctx)
+	_, err := m.stopInactive(ctx)
+	return err
 }
 
-func (m *Mux) stopInactive(ctx context.Context) error {
+func (m *Mux) stopInactive(ctx context.Context) (nativeStopped bool, err error) {
 	inactive := m.awg
 	if m.Status().Transport == plane.WarpAWG {
 		inactive = m.usque
 	}
 	if inactive == nil {
-		return nil
+		return false, nil
 	}
 	info, err := inactive.Info(ctx)
 	if err != nil || !info.Running {
-		return err
+		return false, err
 	}
-	if _, native := inactive.(interface{ NativeInterface() string }); native {
+	_, native := inactive.(interface{ NativeInterface() string })
+	if native {
 		if m.checkNative == nil {
-			return errors.New("принадлежность интерфейса KeeneticOS к WARP не подтверждена")
+			return false, errors.New("принадлежность интерфейса KeeneticOS к WARP не подтверждена")
 		}
 		if err := m.checkNative(ctx); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return stopAndCheck(ctx, inactive)
+	err = stopAndCheck(ctx, inactive)
+	return native && err == nil, err
 }
 
 func (m *Mux) Stop(ctx context.Context) error {
@@ -220,21 +232,91 @@ func (m *Mux) Restart(ctx context.Context) error {
 // RunAction serializes a user run intent and the engine action with profile changes.
 func (m *Mux) RunAction(ctx context.Context, action string, record func() error) error {
 	switch action {
-	case "start", "restart":
-	case "stop":
-		return m.withSelected(true, record, func(e engine.Engine) error { return e.Stop(ctx) })
+	case "start", "restart", "stop":
 	default:
 		return errors.New("неизвестное действие WARP")
 	}
 	return m.withSelected(true, record, func(e engine.Engine) error {
-		if err := m.stopInactive(ctx); err != nil {
-			return err
+		_, native := e.(interface{ NativeInterface() string })
+		if native && record == nil && action != "restart" && m.runIntent != nil {
+			handled, err := m.adoptNativeRun(ctx, e, action == "start")
+			if handled || err != nil {
+				return err
+			}
 		}
-		if action == "restart" {
-			return e.Restart(ctx)
+		// Once the intent is recorded, preflight failures must keep it
+		// pending just like lifecycle failures.
+		if native {
+			m.nativeRetry = true
+			if record != nil {
+				m.nativeConfirm = false
+			}
 		}
-		return e.Start(ctx)
+		run := func(ctx context.Context) (bool, error) {
+			if native && m.checkNative != nil {
+				if err := m.checkNative(ctx); err != nil {
+					return false, err
+				}
+			}
+			var nativeStopped bool
+			var err error
+			if action != "stop" {
+				nativeStopped, err = m.stopInactive(ctx)
+			}
+			if err == nil {
+				switch action {
+				case "stop":
+					err = e.Stop(ctx)
+				case "restart":
+					err = e.Restart(ctx)
+				case "start":
+					err = e.Start(ctx)
+				}
+			}
+			if native {
+				if err == nil {
+					m.nativeRetry, m.nativeConfirm = false, false
+				} else {
+					var pending interface{ NativeStateUnconfirmed() bool }
+					if errors.As(err, &pending) && pending.NativeStateUnconfirmed() == (action != "stop") {
+						m.nativeConfirm = true
+					}
+				}
+			}
+			return native || nativeStopped, err
+		}
+		_, nativeAvailable := m.awg.(interface{ NativeInterface() string })
+		if m.nativeAction != nil && (native || (nativeAvailable && action != "stop")) {
+			return m.nativeAction(ctx, run)
+		}
+		_, err := run(ctx)
+		return err
 	})
+}
+
+func (m *Mux) adoptNativeRun(ctx context.Context, e engine.Engine, expected bool) (bool, error) {
+	// A controller tick may have observed a mismatch before a later explicit
+	// action completed. Re-read both states under the same action lock.
+	intent, err := m.runIntent.LoadDesired(engine.KindUsque)
+	if err != nil || intent.Run == nil || *intent.Run != expected {
+		return true, err
+	}
+	if m.nativeRetry {
+		return false, nil
+	}
+	info, err := e.Info(ctx)
+	if err != nil {
+		return true, err
+	}
+	admin := info.Detail["native_admin_state"]
+	if admin != "up" && admin != "down" {
+		return false, nil
+	}
+	running := admin == "up"
+	if running != expected {
+		_, err = m.runIntent.UpdateDesired(engine.KindUsque, func(d *state.Desired) { d.Run = &running })
+	}
+	return true, err
 }
 
 func (m *Mux) ApplyRouting(ctx context.Context, r engine.Routing) error {
@@ -303,10 +385,52 @@ func (m *Mux) rememberProfileCheck(id, generation string, ok bool) {
 func (m *Mux) Info(ctx context.Context) (engine.Info, error) {
 	if e, transport, generation := m.observation(); e != nil {
 		info, err := e.Info(ctx)
+		if err == nil {
+			m.confirmNativeRun(ctx, e, generation, info.Detail["native_admin_state"])
+		}
 		info.Detail = observationDetail(info.Detail, transport, generation)
 		return info, err
 	}
 	return engine.Info{Kind: m.Kind(), Health: engine.HealthDown}, nil
+}
+
+// A manual Keenetic change can complete a pending Horizon intent. Clear the
+// retry when a stable read confirms it, even when the controller sees no drift.
+func (m *Mux) confirmNativeRun(ctx context.Context, e engine.Engine, generation, admin string) {
+	if generation == "" || (admin != "up" && admin != "down") || !m.action.TryLock() {
+		return
+	}
+	defer m.action.Unlock()
+	if !m.nativeRetry || m.runIntent == nil {
+		return
+	}
+	if _, _, current := m.observation(); current != generation {
+		return
+	}
+	intent, err := m.runIntent.LoadDesired(engine.KindUsque)
+	if err != nil || intent.Run == nil || *intent.Run != (admin == "up") {
+		return
+	}
+	if !m.nativeConfirm || m.nativeAction == nil {
+		m.nativeRetry = false
+		return
+	}
+	err = m.nativeAction(ctx, func(ctx context.Context) (bool, error) {
+		if m.checkNative != nil {
+			if err := m.checkNative(ctx); err != nil {
+				return false, err
+			}
+		}
+		info, err := e.Info(ctx)
+		if err != nil || info.Detail["native_admin_state"] != admin {
+			return false, err
+		}
+		m.nativeRetry, m.nativeConfirm = false, false
+		return true, nil
+	})
+	if err != nil {
+		slog.Warn("не удалось сохранить подтверждённое состояние WireGuard", "err", err)
+	}
 }
 
 // Queue accepts a single transition and lets it finish even if the browser
@@ -477,6 +601,7 @@ func (m *Mux) changeWithProfile(ctx context.Context, p *plane.Manager, target st
 				if err != nil {
 					return err
 				}
+				m.nativeRetry, m.nativeConfirm = false, false
 				m.mu.Lock()
 				m.state.Transport = target
 				m.mu.Unlock()

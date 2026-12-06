@@ -80,7 +80,7 @@ func TestManagedSelectsFreeAndReopensOwned(t *testing.T) {
 func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 	for _, failure := range []string{
 		"", "create rejected", "create response lost", "foreign after create", "mark rejected", "mark response lost",
-		"mark ignored", "import response", "global rejected", "global ignored", "delete response", "wrong public key",
+		"mark ignored", "import response", "global clear rejected", "global clear ignored", "delete response", "wrong public key",
 		"foreign", "owner changed", "marker cleared",
 	} {
 		t.Run(failure, func(t *testing.T) {
@@ -122,6 +122,7 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 					endpoint = "        endpoint 198.18.5.2:51500"
 					allowed = "        allow-ips 0.0.0.0 0.0.0.0"
 					keepalive = "        keepalive-interval 25"
+					global = "    ip global 1000"
 					if failure == "import response" {
 						return "", errors.New("response included " + privateKey)
 					}
@@ -189,14 +190,16 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 						return errors.New("response lost")
 					}
 				case prefix + "ip global 1":
+					global = "    ip global 1"
+				case prefix + "no ip global":
 					if actualKey != privateKey || !managedWireguard(inventory["Wireguard1"]) {
-						t.Fatal("configured global priority before verifying the imported managed interface")
+						t.Fatal("changed the global setting before verifying the imported managed interface")
 					}
-					if failure == "global rejected" {
-						return errors.New("global priority rejected")
+					if failure == "global clear rejected" {
+						return errors.New("clearing global setting rejected")
 					}
-					if failure != "global ignored" {
-						global = "    ip global 1"
+					if failure != "global clear ignored" {
+						global = ""
 					}
 				case "no interface Wireguard1":
 					delete(inventory, "Wireguard1")
@@ -226,11 +229,11 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 			if !wantStageErr && (!a.ProfileConfigured() || a.ProfileID() != "picked" || endpoint == "" || actualKey != privateKey) {
 				t.Fatal("saved profile is not installed")
 			}
-			if !wantStageErr && global != "    ip global 1" {
-				t.Fatal("new WireGuard cannot be permitted in the Horizon policy")
+			if !wantStageErr && global != "" {
+				t.Fatal("new WireGuard is configured as an internet connection before start")
 			}
-			if (failure == "global rejected" || failure == "global ignored") && (a.ProfileConfigured() || a.ProfileID() != "" || a.Start(ctx) == nil) {
-				t.Fatal("WireGuard became usable without confirmed global priority")
+			if (failure == "global clear rejected" || failure == "global clear ignored") && (a.ProfileConfigured() || a.ProfileID() != "" || a.Start(ctx) == nil) {
+				t.Fatal("WireGuard became usable before confirmation that internet access was disabled")
 			}
 			if failure == "owner changed" {
 				inventory["Wireguard1"] = nativeInterface{Type: "Wireguard", Description: "Another"}

@@ -38,6 +38,7 @@ install-check:
 	sh engines/nuxk-nfqws2/shim_test.sh
 	sh engines/nuxk-xray/shim_test.sh
 	sh engines/nuxk-smartdns/shim_test.sh
+	python3 -m unittest discover -s engines/nuxk-usque/tests
 	sh install/lite_test.sh
 	sh install/full_test.sh
 
