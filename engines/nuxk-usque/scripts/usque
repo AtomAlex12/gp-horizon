@@ -153,10 +153,27 @@ fn_registration_signal() {
 fn_create_session() {
     local usq_addresses="" usq_wan="" usq_source="" usq_queue=""
     local usq_out="usque_api_o_$$" usq_in="usque_api_i_$$"
-    local usq_out_created=0 usq_in_created=0 usq_child="" result=0 old_umask old_traps
+    local usq_out_created=0 usq_in_created=0 usq_child="" result=0 old_umask old_traps usq_traps_file
     old_umask=$(umask)
-    old_traps=$(trap)
     umask 077
+    # dash resets inherited traps inside $(trap); capture in THIS shell.
+    # The snapshot is private and removed before any bootstrap trap or rule.
+    usq_traps_file=$(mktemp "${TMPDIR:-/tmp}/usque-register-traps.XXXXXX") || {
+        umask "$old_umask"
+        echo "WARP registration: cannot preserve shell traps" >&2
+        return 1
+    }
+    if ! trap >"$usq_traps_file" || ! old_traps=$(cat "$usq_traps_file"); then
+        rm -f "$usq_traps_file"
+        umask "$old_umask"
+        echo "WARP registration: cannot preserve shell traps" >&2
+        return 1
+    fi
+    if ! rm -f "$usq_traps_file"; then
+        umask "$old_umask"
+        echo "WARP registration: cannot remove shell trap snapshot" >&2
+        return 1
+    fi
     trap 'fn_registration_exit $?' 0
     trap 'fn_registration_signal 129' HUP
     trap 'fn_registration_signal 130' INT

@@ -23,6 +23,8 @@ if name == "cat":
         if not os.environ.get("NO_QUEUE"):
             print("417 1234 0 2 65531 0 0 1 1")
         sys.exit(0)
+    if len(args) == 1 and "usque-register-traps." in args[0]:
+        (root / "trap-snapshot-mode").write_text(oct(pathlib.Path(args[0]).stat().st_mode & 0o777))
     os.execv("/bin/cat", ["cat"] + args)
 if name == "nslookup":
     print("Server: 127.0.0.1\nAddress 1: 127.0.0.1\nName: api.cloudflareclient.com\nAddress 1: 8.6.112.0\nAddress 2: 8.47.69.0")
@@ -38,7 +40,8 @@ if name == "ip":
 state_path = root / "firewall.json"
 state = json.loads(state_path.read_text())
 if name == "usque":
-    (root / "registration.json").write_text(json.dumps({"args": args, "firewall": state}))
+    (root / "registration.json").write_text(json.dumps({"args": args, "firewall": state,
+        "trap_snapshots": [p.name for p in pathlib.Path(os.environ["TMPDIR"]).glob("usque-register-traps.*")]}))
     print("SECRET-SESSION-TOKEN")
     print("SECRET-SESSION-TOKEN", file=sys.stderr)
     (root / "ready").write_text(str(os.getpid()))
@@ -120,8 +123,11 @@ class RegistrationBootstrap(unittest.TestCase):
         self.initial = {"nfqws_post": [], "nfqws_pre": []}
         (self.root / "firewall.json").write_text(json.dumps(self.initial))
         self.session = self.root / "new-session.conf"
+        self.trap_dir = self.root / "trap-snapshots"
+        self.trap_dir.mkdir()
         self.env = dict(os.environ, FIXTURE=str(self.root),
                         PATH=str(self.bin) + ":" + os.environ["PATH"],
+                        TMPDIR=str(self.trap_dir),
                         USQUE_BIN=str(self.bin / "usque"), SESSION_FILE=str(self.session))
         self.script = Path(__file__).resolve().parents[1] / "scripts" / "usque"
         self.shell = os.environ.get("TEST_SH", "sh").split()
@@ -132,6 +138,7 @@ class RegistrationBootstrap(unittest.TestCase):
                                 text=True, capture_output=True, timeout=15)
         self.assertNotIn("SECRET-SESSION-TOKEN", result.stdout + result.stderr)
         self.assertEqual(self.firewall(), self.initial, "temporary firewall state leaked")
+        self.assertEqual(list(self.trap_dir.iterdir()), [], "trap snapshot leaked")
         return result
 
     def firewall(self):
@@ -174,6 +181,8 @@ class RegistrationBootstrap(unittest.TestCase):
             self.assertIn("0x40000000/0x40000000", rules[0])
             self.assertEqual(rules[-1], ["-j", "RETURN"])
         self.assertEqual(self.session.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.registration()["trap_snapshots"], [])
+        self.assertEqual((self.root / "trap-snapshot-mode").read_text(), "0o600")
         for line in (self.root / "iptables-argv.jsonl").read_text().splitlines():
             argv = json.loads(line)
             if "-w" in argv:
@@ -227,6 +236,7 @@ class RegistrationBootstrap(unittest.TestCase):
         self.assertIn("CALLER-EXIT-TRAP", result.stdout)
         self.assertNotIn("SECRET-SESSION-TOKEN", result.stdout + result.stderr)
         self.assertEqual(self.firewall(), self.initial)
+        self.assertEqual(list(self.trap_dir.iterdir()), [])
 
     def test_term_stops_child_and_cleans_firewall(self):
         proc = subprocess.Popen(self.shell + ["-c", "trap 'printf CALLER-EXIT-TRAP' 0; . \"$1\"; fn_create_session_if_required",
@@ -253,6 +263,7 @@ class RegistrationBootstrap(unittest.TestCase):
         self.assertIn("CALLER-EXIT-TRAP", stdout)
         self.assertNotEqual(proc.returncode, 0)
         self.assertEqual(self.firewall(), self.initial)
+        self.assertEqual(list(self.trap_dir.iterdir()), [])
         with self.assertRaises(ProcessLookupError):
             os.kill(child, 0)
 
