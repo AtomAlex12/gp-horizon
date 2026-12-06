@@ -430,8 +430,12 @@ EOF
 }
 
 do_controller() {
+    C="$DIR/docker-compose.yml"
+    if [ -e "$C" ] && [ ! -w "$C" ]; then
+        die "нет прав на запись в $C (пользователь $(id -un))"
+    fi
     uses_old=""
-    [ -f "$DIR/docker-compose.yml" ] && grep -q "name: ${OLD_PROJECT}_controller-data" "$DIR/docker-compose.yml" && uses_old=1
+    [ -f "$C" ] && grep -q "name: ${OLD_PROJECT}_controller-data" "$C" && uses_old=1
     old=$($DOCKER ps -a --filter "label=com.docker.compose.project=$OLD_PROJECT" --filter "label=com.docker.compose.service=controller" --format '{{.Names}}' 2>/dev/null | head -n 1)
     if [ -n "$old" ]; then
         warn "здесь уже работает контроллер из deploy/pi ($old) — сборка из исходников для разработки"
@@ -449,10 +453,11 @@ do_controller() {
 
     step "Контроллер $VERSION"
     report running "Скачиваю образ контроллера $VERSION"
-    C="$DIR/docker-compose.yml"
-    rm -f "$C.prev"
-    [ -f "$C" ] && cp -f "$C" "$C.prev"
-    write_compose "${uses_old:+old}"
+    rm -f "$C.prev" || die "не удалось обновить резервную копию $C.prev"
+    if [ -f "$C" ]; then
+        cp -f "$C" "$C.prev" || die "не удалось сохранить резервную копию $C.prev"
+    fi
+    write_compose "${uses_old:+old}" || die "не удалось записать $C"
     note "$C · образ $(image)"
     if [ "${NUXK_PULL:-1}" != 0 ]; then
         run "$DOCKER compose -f '$C' pull" ||
