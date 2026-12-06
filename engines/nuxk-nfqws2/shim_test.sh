@@ -108,9 +108,9 @@ start)
     if [ -e "$root/pause-stock" ]; then
         touch "$root/stock-entered"
         attempts=0
-        until [ -e "$root/release-stock" ] || [ "$attempts" -ge 60 ]; do
+        until [ -e "$root/release-stock" ] || [ "$attempts" -ge 10 ]; do
             attempts=$((attempts + 1))
-            sleep 0.1
+            sleep 1
         done
     fi
     [ ! -s "$table" ] || exit 1
