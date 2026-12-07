@@ -56,11 +56,12 @@ type SmartDNSState struct {
 type smartDNS struct {
 	o SmartDNSOptions
 
-	mu      sync.Mutex
-	applied string // the configuration SmartDNS runs with
-	version string
-	up      bool
-	lastErr string
+	operations sync.Mutex // the init script has one configuration and one daemon
+	mu         sync.Mutex
+	applied    string // the configuration SmartDNS runs with
+	version    string
+	up         bool
+	lastErr    string
 
 	// the audit log, read as it grows
 	off  int64
@@ -181,6 +182,14 @@ func urlHost(u string) string {
 
 // run: the init script, with what it printed on failure.
 func (d *smartDNS) run(ctx context.Context, stdin string, args ...string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if args[0] != "info" {
+		// Once started, let the script finish replacing or restoring the
+		// configuration even if the request that started it goes away.
+		ctx = context.WithoutCancel(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, d.o.Script, args...)
@@ -213,6 +222,8 @@ func (d *smartDNS) run(ctx context.Context, stdin string, args ...string) (strin
 // apply: SmartDNS running with this configuration — written and restarted
 // only if it changed; the script takes the old one back if it won't start.
 func (d *smartDNS) apply(ctx context.Context, conf string) error {
+	d.operations.Lock()
+	defer d.operations.Unlock()
 	d.mu.Lock()
 	same := d.applied == conf
 	d.mu.Unlock()
@@ -243,6 +254,8 @@ func (d *smartDNS) outdated(conf string) bool {
 }
 
 func (d *smartDNS) stop(ctx context.Context) error {
+	d.operations.Lock()
+	defer d.operations.Unlock()
 	_, err := d.run(ctx, "", "down") // and not at the next boot either
 	d.mu.Lock()
 	d.up = false
@@ -251,6 +264,8 @@ func (d *smartDNS) stop(ctx context.Context) error {
 }
 
 func (d *smartDNS) restart(ctx context.Context) error {
+	d.operations.Lock()
+	defer d.operations.Unlock()
 	_, err := d.run(ctx, "", "restart")
 	return err
 }
