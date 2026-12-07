@@ -634,12 +634,12 @@ func (b *Backend) protectedDNSState(ctx context.Context, protected string, clien
 		}
 		return dnsNativeState{
 			public: true, protectedHosts: clients,
-			home: dnsNativeProfile{exists: true, upstreams: []string{protected}},
+			home: dnsNativeProfile{exists: true, intercept: true, upstreams: []string{protected}},
 		}, nil
 	}
 	state := dnsNativeState{
 		public: true, segment: true, hosts: clients,
-		home: dnsNativeProfile{exists: true, upstreams: []string{protected}},
+		home: dnsNativeProfile{exists: true, intercept: true, upstreams: []string{protected}},
 	}
 	if len(clients) != 0 {
 		ordinary, err := b.ordinaryDNSUpstreams(ctx, protected)
@@ -787,10 +787,8 @@ func appendDNSProfileChanges(commands []string, profile string, have, want dnsNa
 	const prefix = "dns-proxy "
 	if !have.exists {
 		commands = append(commands, prefix+"filter profile "+profile+" description "+dnsProfileOwner)
-		// Keenetic enables external DNS interception for newly created profiles.
-		have.intercept = true
 	}
-	if have.intercept != want.intercept {
+	if !have.exists || have.intercept != want.intercept {
 		command := prefix + "no filter profile "
 		if want.intercept {
 			command = prefix + "filter profile "

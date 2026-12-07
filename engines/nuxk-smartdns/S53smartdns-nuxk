@@ -29,10 +29,28 @@ die() {
     exit 1
 }
 
-is_running() {
+managed_pid() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+    [ "${exe% (deleted)}" = "$SMARTDNS_EXE" ] || return 1
+    args=$(tr '\000' '\n' 2>/dev/null <"/proc/$1/cmdline") || return 1
+    [ "$args" = "$SMARTDNS_ARGS" ]
+}
+
+tracked_running() {
     [ -f "$PIDFILE" ] || return 1
     pid=$(cat "$PIDFILE" 2>/dev/null)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    managed_pid "$pid"
+}
+
+is_running() {
+    tracked_running && return 0
+    # A previous attempt can lose the PID file while the daemon holds the port.
+    # Only recover our own daemon, including its exact config and PID paths.
+    for pid in $(pidof "${SMARTDNS_BIN##*/}" 2>/dev/null); do
+        managed_pid "$pid" && return 0
+    done
+    return 1
 }
 
 tail_log() { tail -n 3 "$RUN/smartdns.log" 2>/dev/null | tr '\n' ' '; }
@@ -50,17 +68,17 @@ run() {
     rc=$?
     i=0
     while [ "$i" -lt "$WAIT" ]; do
-        is_running && break
+        tracked_running && break
         sleep 1
         i=$((i + 1))
     done
-    if ! is_running; then
+    if ! tracked_running; then
         rm -f "$PIDFILE"
         die "SmartDNS не запустился (код $rc): $(tr '\n' ' ' <"$RUN/start.out" 2>/dev/null) $(tail_log)"
     fi
     # alive a moment later: a bad option stops it right after the fork
     sleep 1
-    is_running || {
+    tracked_running || {
         rm -f "$PIDFILE"
         die "SmartDNS запустился и сразу завершился: $(tail_log)"
     }
@@ -73,11 +91,15 @@ halt() {
     fi
     kill "$pid" 2>/dev/null
     i=0
-    while [ "$i" -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
+    while [ "$i" -lt 10 ] && managed_pid "$pid"; do
         sleep 1
         i=$((i + 1))
     done
-    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    if managed_pid "$pid"; then
+        kill -9 "$pid" 2>/dev/null
+        sleep 1
+        managed_pid "$pid" && die "Не удалось остановить SmartDNS (PID $pid)"
+    fi
     rm -f "$PIDFILE"
 }
 
@@ -119,7 +141,7 @@ set_config() {
         die "set-config: в конфигурации недопустимые символы"
     fi
     touch "$ON"
-    if is_running && [ -f "$CONF" ] && [ "$(cat "$STAGE")" = "$(cat "$CONF")" ]; then
+    if tracked_running && [ -f "$CONF" ] && [ "$(cat "$STAGE")" = "$(cat "$CONF")" ]; then
         rm -f "$STAGE"
         echo "unchanged"
         return 0
@@ -129,8 +151,8 @@ set_config() {
         had=1
         cp -p "$CONF" "$CONF.prev"
     fi
-    mv "$STAGE" "$CONF"
     halt
+    mv "$STAGE" "$CONF"
     if (run) 2>"$DIR/.start.err"; then
         rm -f "$CONF.prev" "$DIR/.start.err"
         echo "applied"
@@ -146,6 +168,9 @@ set_config() {
     rm -f "$CONF" "$ON"
     die "SmartDNS не запустился с этой конфигурацией. $why"
 }
+
+SMARTDNS_EXE=$(readlink -f "$SMARTDNS_BIN" 2>/dev/null) || SMARTDNS_EXE=$SMARTDNS_BIN
+SMARTDNS_ARGS=$(printf '%s\n' "$SMARTDNS_BIN" -c "$CONF" -p "$PIDFILE")
 
 case "$1" in
 up)

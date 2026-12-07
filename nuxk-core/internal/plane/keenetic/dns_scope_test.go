@@ -457,6 +457,9 @@ func TestScopedProtectedDNSMigratesAndRestoresWithoutChangingWARP(t *testing.T) 
 	if err := b.SetHorizonDNSClients(ctx, []string{firstClient}, testHorizonDNS); err != nil {
 		t.Fatal(err)
 	}
+	if !f.profiles[dnsHomeProfile].intercept || f.profiles[dnsBypassProfile].intercept {
+		t.Fatal("only the protected DNS profile should intercept external DNS")
+	}
 	requireDNSRecords(t, f, warp)
 	if err := b.VerifyHorizonDNSBinding(ctx, testHorizonDNS, testWARPDNS); err != nil {
 		t.Fatal(err)
@@ -623,6 +626,50 @@ func TestHorizonDNSSelectionEmptyAndDisabledLifecycle(t *testing.T) {
 	}
 	if err := selectHorizonDNS(t, b, nil); err == nil {
 		t.Fatal("nil selected list must not silently change the DNS selection")
+	}
+}
+
+func TestHorizonDNSSelectionRepairsDisabledIntercept(t *testing.T) {
+	ctx := context.Background()
+	const selected = "02:00:00:00:00:01"
+	const enable = "dns-proxy filter profile " + dnsHomeProfile + " intercept enable"
+	b, f := dnsScopeFixture(t)
+	f.proxies = map[string]string{"System": "dns_server = 192.168.1.1 .\n"}
+	if err := b.SetHorizonDNSBinding(ctx, true, testHorizonDNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := selectHorizonDNS(t, b, []string{selected}); err != nil {
+		t.Fatal(err)
+	}
+	if err := (DNSHook{B: b}).Attach(ctx, testHorizonDNS); err != nil {
+		t.Fatal(err)
+	}
+	if _, commands := f.state(); !slices.Contains(commands, enable) {
+		t.Fatal("new protected profile must explicitly enable DNS interception")
+	}
+
+	f.mu.Lock()
+	f.profiles[dnsHomeProfile].intercept = false // state left by an older release
+	f.ignore = enable
+	f.mu.Unlock()
+	if err := b.VerifyHorizonDNSBinding(ctx, testHorizonDNS); err == nil {
+		t.Fatal("verification accepted a protected profile with interception disabled")
+	}
+	if err := selectHorizonDNS(t, b, []string{selected}); err == nil {
+		t.Fatal("reapply accepted a router response that did not enable interception")
+	}
+	f.mu.Lock()
+	f.ignore = ""
+	f.mu.Unlock()
+	if err := selectHorizonDNS(t, b, []string{selected}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.VerifyHorizonDNSBinding(ctx, testHorizonDNS); err != nil {
+		t.Fatal(err)
+	}
+	if !f.profiles[dnsHomeProfile].intercept || f.hosts[selected] != dnsHomeProfile ||
+		f.segment != "" || len(f.hosts) != 1 {
+		t.Fatalf("reapply did not repair just the selected host: %+v", f.dnsFilterResponse())
 	}
 }
 

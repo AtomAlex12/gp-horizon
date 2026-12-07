@@ -117,6 +117,67 @@ type smartFake struct {
 	slow  atomic.Bool // answers late
 }
 
+func TestSmartDNSReconfigureSerializesInitScript(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "init")
+	body := `#!/bin/sh
+[ "$1" = set-config ] || exit 0
+cd "$(dirname "$0")" || exit 1
+mkdir busy || exit 1
+trap 'rmdir busy' EXIT
+cat >config || exit 1
+if grep -qx first config; then
+    touch ready
+    while [ ! -f release ]; do sleep 0.02; done
+fi
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d := newSmartDNS(&SmartDNSOptions{Script: script, Dir: dir})
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	request, disconnect := context.WithCancel(ctx)
+	defer disconnect()
+	first, second := make(chan error, 1), make(chan error, 1)
+	release := filepath.Join(dir, "release")
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
+	go func() { first <- d.apply(request, "first\n") }()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("first operation did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	disconnect()
+	go func() { second <- d.apply(ctx, "second\n") }()
+	select {
+	case err := <-second:
+		t.Fatalf("second apply returned before the first finished: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []chan error{first, second} {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("apply did not finish")
+		}
+	}
+	if d.outdated("second\n") {
+		t.Fatal("last applied configuration was not recorded")
+	}
+}
+
 func newSmartFake(t *testing.T, addr string, refuse bool) *smartFake {
 	t.Helper()
 	dir := t.TempDir()

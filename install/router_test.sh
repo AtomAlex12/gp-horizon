@@ -18,15 +18,19 @@ esac
 URL="http://bin.entware.net/$FEED"
 
 # the test harness itself needs these (the router has curl from opkg; the
-# fake agent checks signatures with ssh-keygen, the fake unzip is python)
-if ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
-    apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends curl ca-certificates openssh-client python3 >/dev/null
+# fake agent checks signatures with ssh-keygen, the fake unzip is python,
+# and the fake SmartDNS is compiled before restricting PATH).
+if ! command -v ssh-keygen >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null && apt-get install -y -qq --no-install-recommends curl ca-certificates openssh-client python3 gcc libc6-dev >/dev/null
 fi
 mkdir -p /allow
 for t in curl ssh-keygen python3; do ln -sf "$(command -v "$t")" "/allow/$t"; done
 
 # Entware: BusyBox and the C library it links against, into /opt
 TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+cc -o "$TMP/smartdns-fixture" engines/nuxk-smartdns/testdata/smartdns.c
+export SMARTDNS_TEST_BINARY="$TMP/smartdns-fixture"
 curl -fsSL "$URL/Packages" -o "$TMP/Packages"
 for pkg in busybox libc libgcc libpthread librt; do
     f=$(awk -v p="Package: $pkg" '$0 == p { on = 1 } on && /^Filename:/ { print $2; exit }' "$TMP/Packages")
@@ -52,5 +56,4 @@ for t in engines/nuxk-nfqws2/shim_test.sh engines/nuxk-xray/shim_test.sh engines
         tail -n 1 "$TMP/out"
     fi
 done
-rm -rf "$TMP"
 exit "$fail"
