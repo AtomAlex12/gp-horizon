@@ -532,24 +532,28 @@ scope_default_interface() {
 }
 
 scope_global_interfaces() {
-    # Horizon's own tunnel interfaces can be global for DNS routing without
-    # belonging to the WAN-only client policy. All other global interfaces
-    # must still amount to the current single ordinary uplink.
-    awk -v tunnels="$1" -v route="${2:-}" '
+    # The explicitly configured native WARP interface belongs to Horizon even
+    # when it was imported manually and has a user-visible description.
+    awk -v tunnels="$1" -v route="${2:-}" -v scope="${3:-}" -v manual="${NUXK_NATIVE_WARP_IFACE:-}" '
         function flush(owned, effective) {
             owned = (name ~ /^OpkgTun[0-9]+$/ && (descr == "usque" || descr == "nuxk-vless")) ||
-                (name ~ /^Wireguard[0-9]+$/ && descr == "Horizon-WARP-Managed")
+                (name ~ /^Wireguard[0-9]+$/ && (descr == "Horizon-WARP-Managed" || name == manual))
             if (name == "" || !global || owned != tunnels) return
-            effective=(alias != "" ? alias : name)
+            effective = (alias != "" ? alias : name)
             if (tunnels) {
                 print effective
+                if (effective != name) print name
                 return
             }
+            if (effective !~ /^[A-Za-z0-9_][A-Za-z0-9_.\/-]*$/ ||
+                name !~ /^[A-Za-z0-9_][A-Za-z0-9_.\/-]*$/ ||
+                effective in seen || name in seen) invalid=1
+            seen[effective]=seen[name]=1
             ordinary++
-            if (route == name || route == alias) {
-                wan=effective
-                full_name=name
-            }
+            wan[ordinary]=effective " " name
+            if (route == name || route == alias) active++
+            if (name ~ /^(GigabitEthernet|FastEthernet)[0-9]+(\/Vlan[0-9]+)?$/) wired++
+            if (name ~ /^WifiMaster[0-9]+\/WifiStation[0-9]+$/) wifi++
         }
         /^[^[:space:]]/ {
             flush()
@@ -563,25 +567,38 @@ scope_global_interfaces() {
         END {
             flush()
             if (!tunnels) {
-                if (ordinary != 1 || wan !~ /^[A-Za-z0-9_][A-Za-z0-9_.\/-]*$/ ||
-                    full_name !~ /^[A-Za-z0-9_][A-Za-z0-9_.\/-]*$/) exit 1
-                print wan, full_name
+                # Keenetic chooses the active uplink between the permitted
+                # wired WAN and Wi-Fi station according to native priorities.
+                if (invalid || active != 1 || (ordinary != 1 &&
+                    !(scope == "horizon" && ordinary == 2 && wired == 1 && wifi == 1))) exit 1
+                for (i=1; i<=ordinary; i++) print wan[i]
             }
         }'
 }
 
 scope_wan_only_profile() {
-    # Keenetic records explicit refusals for tunnel interfaces created after
-    # this policy. They preserve the intended WAN-only route.
-    awk -v wan="$1" -v full_name="$2" -v owned="$3" -v label="$4" '
-        BEGIN { split(owned, names, "\n"); for (n in names) tunnels[names[n]]=1 }
+    # A configured interface can appear by ID or by alias in the policy.
+    awk -v wans="$1" -v owned="$2" -v label="$3" '
+        BEGIN {
+            total=split(wans, rows, "\n")
+            for (i=1; i<=total; i++) {
+                split(rows[i], fields, " ")
+                uplink[fields[1]]=uplink[fields[2]]=i
+            }
+            split(owned, names, "\n")
+            for (i in names) tunnels[names[i]]=1
+        }
         $0=="description " label { next }
-        NF==3 && $1=="permit" && $2=="global" && ($3==wan || $3==full_name) { allowed++; next }
+        NF==3 && $1=="permit" && $2=="global" && $3 in uplink {
+            if (seen[uplink[$3]]++) invalid=1
+            allowed++
+            next
+        }
         NF==4 && $1=="no" && $2=="permit" && $3=="global" && tunnels[$4] { next }
         label=="Horizon" && NF==3 && $1=="permit" && $2=="global" && tunnels[$3] { next }
         label=="Horizon" && $1=="dns-proxy" && $2=="route" && $3=="object-group" && $4 ~ /^nuxk-[a-zA-Z0-9-]+$/ { next }
         { invalid=1 }
-        END { exit !(allowed==1 && !invalid) }'
+        END { exit !(allowed==total && !invalid) }'
 }
 
 scope_expected_clients() {
@@ -650,7 +667,7 @@ scope_confirm_engine() {
 }
 
 apply_device_scope() (
-    local mode id original stage settings policies profile iface iface_name route_iface routes4 routes6 wan mark was_running=0 created=0
+    local mode id original stage settings policies profile iface route_iface routes4 routes6 wans wan_ifaces tunnels mark was_running=0 created=0
     local wanted_name="$SCOPE_NAME" profile_name renamed=0 changed=0 saved=0 deleted=0
     local attempted_start=0
     [ "${2:-}" != horizon ] || wanted_name="$HORIZON_SCOPE_NAME"
@@ -715,12 +732,12 @@ apply_device_scope() (
         routes4=$(scope_cli 'show ip route') || die "Не удалось прочитать маршруты IPv4 Keenetic"
         route_iface=$(printf '%s\n' "$routes4" | scope_default_interface) ||
             die "Выбор устройств требует один обычный WAN Keenetic"
-        wan=$(printf '%s\n' "$settings" | scope_global_interfaces 0 "$route_iface") ||
-            die "Выбор устройств требует один глобальный WAN без резервных подключений"
-        iface=${wan% *}
-        iface_name=${wan#* }
+        wans=$(printf '%s\n' "$settings" | scope_global_interfaces 0 "$route_iface" "${2:-}") ||
+            die "Выбор устройств требует один глобальный WAN или проводной WAN с резервным Wi-Fi"
+        wan_ifaces=$(printf '%s\n' "$wans" | awk '{ print $1 }')
+        tunnels=$(printf '%s\n' "$settings" | scope_global_interfaces 1)
         if [ -n "$profile" ] &&
-            ! printf '%s\n' "$profile" | scope_wan_only_profile "$iface" "$iface_name" "$(printf '%s\n' "$settings" | scope_global_interfaces 1)" "$profile_name"; then
+            ! printf '%s\n' "$profile" | scope_wan_only_profile "$wans" "$tunnels" "$profile_name"; then
             die "Политика устройств Horizon изменена вне Horizon"
         fi
         routes6=$(scope_cli 'show ipv6 route') || die "Не удалось проверить маршруты IPv6 Keenetic"
@@ -806,10 +823,14 @@ EOF
         local restore_failed=0
         if [ "$attempted_start" = 1 ]; then (stop_engine) || restore_failed=1; fi
         if [ "$deleted" = 1 ]; then
-            iface=$(printf '%s\n' "$profile" | awk '$1=="permit" && $2=="global" && NF==3 { print $3 }')
+            local prior_permits
+            prior_permits=$(printf '%s\n' "$profile" |
+                awk '$1=="permit" && $2=="global" && NF==3 && $3 ~ /^[A-Za-z0-9_][A-Za-z0-9_.\/-]*$/ { print $3 }')
             scope_cli "ip policy $SCOPE_ID" >/dev/null &&
-                scope_cli "ip policy $SCOPE_ID description $profile_name" >/dev/null &&
+                scope_cli "ip policy $SCOPE_ID description $profile_name" >/dev/null || restore_failed=1
+            for iface in $prior_permits; do
                 scope_cli "ip policy $SCOPE_ID permit global $iface" >/dev/null || restore_failed=1
+            done
         fi
         scope_restore_clients "$stage/add" || restore_failed=1
         if [ -n "$mark" ]; then scope_assign_clients "$stage/remove" || restore_failed=1; fi
@@ -834,8 +855,13 @@ EOF
         scope_cli "ip policy $SCOPE_ID" >/dev/null || rollback_scope
         created=1
         scope_cli "ip policy $SCOPE_ID description $wanted_name" >/dev/null || rollback_scope
-        scope_cli "ip policy $SCOPE_ID permit global $iface" >/dev/null || rollback_scope
+        for iface in $wan_ifaces; do
+            scope_cli "ip policy $SCOPE_ID permit global $iface" >/dev/null || rollback_scope
+        done
         [ -n "$(scope_mark "$wanted_name")" ] || rollback_scope
+        settings=$(scope_cli 'show running-config') || rollback_scope "не удалось прочитать разрешения WAN"
+        printf '%s\n' "$settings" | scope_profile |
+            scope_wan_only_profile "$wans" "$tunnels" "$wanted_name" || rollback_scope "разрешения WAN не подтверждены Keenetic"
     elif [ "$mode" != all ] && [ "$profile_name" != "$wanted_name" ]; then
         scope_cli "ip policy $SCOPE_ID description $wanted_name" >/dev/null || rollback_scope
         renamed=1

@@ -147,7 +147,7 @@ set_config() {
         return 0
     fi
     had=""
-    if [ -f "$CONF" ]; then
+    if [ "${1:-}" != warp-only ] && [ -f "$CONF" ]; then
         had=1
         cp -p "$CONF" "$CONF.prev"
     fi
@@ -165,7 +165,7 @@ set_config() {
         (run) 2>/dev/null
         die "SmartDNS не запустился с новой конфигурацией — вернул прежнюю. $why"
     fi
-    rm -f "$CONF" "$ON"
+    rm -f "$CONF" "$CONF.prev" "$ON"
     die "SmartDNS не запустился с этой конфигурацией. $why"
 }
 
@@ -199,7 +199,7 @@ status)
     fi
     ;;
 info) info ;;
-set-config) set_config ;;
+set-config) set_config "${2:-}" ;;
 *)
     echo "usage: $0 {up|down|start|stop|restart|status|info|set-config}" >&2
     exit 1

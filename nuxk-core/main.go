@@ -174,10 +174,13 @@ func main() {
 	}
 	warpRuntime := makeWarp(cfg, planeIntent, firmwareErr)
 	warpMux := warpRuntime.mux
-	var nativeWarp string
+	var nativeWarp, manualNativeWarp string
 	if warpRuntime.native != nil {
 		warpMux.ConfigureNativeRunIntent(st)
 		nativeWarp = warpRuntime.native.NativeInterface()
+		if !warpRuntime.native.Provisionable() {
+			manualNativeWarp = nativeWarp
+		}
 		restore, cancel := context.WithTimeout(context.Background(), 16*time.Second)
 		if err := restoreNativeWarpProfile(restore, warpRuntime.native, planeIntent, scout); err != nil {
 			slog.Warn("warp: не удалось сверить сохранённый профиль WireGuard Keenetic", "err", err)
@@ -230,7 +233,7 @@ func main() {
 	// plan-only unless PLANE_APPLY=1.
 	var pm *plane.Manager
 	keeneticAPI := keenetic.New(cfg.Plane.RCI)
-	keeneticAPI.ConfigureHorizonRoutePermitStore(st)
+	keeneticAPI.ConfigureHorizonRoutePermits(st, manualNativeWarp)
 	switch cfg.Plane.Backend {
 	case "", "off":
 	case "keenetic":
@@ -295,7 +298,7 @@ func main() {
 	var devices *api.DeviceScopes
 	var restoredDevicePolicy bool
 	if nfqwsAdapter != nil {
-		scope := nfqwsAdapter.DeviceScope(cfg.Engines.Nfqws2)
+		scope := nfqwsAdapter.DeviceScope(cfg.Engines.Nfqws2, manualNativeWarp)
 		devices = api.NewDeviceScopes(st, keeneticAPI.Clients, scope.Apply)
 		if pm != nil {
 			addresses := []string{cfg.DNSAddr()}

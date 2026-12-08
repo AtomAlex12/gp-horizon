@@ -283,9 +283,12 @@ case "$2" in
             printf '!\ninterface OpkgTun3\n    description site-uplink\n    ip global auto\n'
         fi
         if [ -f "$d/managed" ]; then
-            permit=ISP
-            [ ! -f "$d/wan-permit" ] || permit=$(cat "$d/wan-permit")
-            printf '!\nip policy PolicyNuxk\n    description %s\n    permit global %s\n' "$(cat "$d/policy-name")" "$permit"
+            printf '!\nip policy PolicyNuxk\n    description %s\n' "$(cat "$d/policy-name")"
+            if [ -f "$d/wan-permit" ]; then
+                printf '    permit global %s\n' "$(cat "$d/wan-permit")"
+            elif [ -f "$d/active-wan-permits" ]; then
+                sed 's/^/    permit global /' "$d/active-wan-permits"
+            fi
             [ ! -f "$d/managed-tunnels" ] || printf '    no permit global OpkgTun0\n    no permit global OpkgTun1\n'
             [ ! -f "$d/scoped-route" ] || printf '    permit global OpkgTun0\n    dns-proxy route object-group nuxk-warp OpkgTun0 auto\n'
         fi
@@ -317,10 +320,12 @@ case "$2" in
         [ -f "$d/managed" ] || exit 1
         printf '%s\n' "${2##* }" > "$d/policy-name"
         ;;
-    'ip policy PolicyNuxk permit global ISP')
+    'ip policy PolicyNuxk permit global '*)
         [ -f "$d/managed" ] || exit 1
+        if [ -f "$d/reject-backup-permit" ] && [ "${2##* }" = WifiMaster1/WifiStation0 ]; then exit 1; fi
+        printf '%s\n' "${2##* }" >> "$d/active-wan-permits"
         ;;
-    'no ip policy PolicyNuxk') rm -f "$d/managed" ;;
+    'no ip policy PolicyNuxk') rm -f "$d/managed" "$d/active-wan-permits" ;;
     'system configuration save') : ;;
     'ip hotspot host '*)
         set -- $2
@@ -498,6 +503,43 @@ check "scope recognizes the full name in the existing policy" "$(check_horizon)"
 printf 'OtherUplink\n' >"$ROOT/wan-permit"
 reject_horizon "scope rejects a policy pointing at a different uplink" "изменена вне Horizon"
 rm "$ROOT/wan-config" "$ROOT/wan-routes" "$ROOT/wan-permit"
+rm "$ROOT/scoped-route"
+check "clear previous scope before failover fixture" "$(scope all)" "applied"
+cat > "$ROOT/wan-config" <<'EOF'
+interface GigabitEthernet1
+    rename ISP
+    ip global 1000
+!
+interface WifiMaster1/WifiStation0
+    ip global 500
+!
+interface Wireguard2
+    description Manual-WARP
+    ip global 65000
+EOF
+export NUXK_NATIVE_WARP_IFACE=Wireguard2
+printf '0.0.0.0/0 192.0.2.1 ISP U 1000\n' >"$ROOT/wan-routes"
+check "Horizon saves with a wired WAN, Wi-Fi backup and dedicated WireGuard" \
+    "$(printf 'selected\n\n' | sh "$SHIM" apply-horizon-scope)" "applied"
+check "Horizon permits both WANs and leaves the WireGuard permit to route management" \
+    "$(sort "$ROOT/active-wan-permits" 2>/dev/null | tr '\n' ' ')" "ISP WifiMaster1/WifiStation0 "
+printf '0.0.0.0/0 192.0.2.2 WifiMaster1/WifiStation0 U 1000\n' >"$ROOT/wan-routes"
+check "Horizon accepts the existing policy after failover" "$(check_horizon)" "checked"
+printf '0.0.0.0/0 192.0.2.1 ISP U 1000\n' >"$ROOT/wan-routes"
+check "Horizon accepts the existing policy after failback" "$(check_horizon)" "checked"
+unset NUXK_NATIVE_WARP_IFACE
+reject_horizon "Horizon still refuses a WireGuard not dedicated to WARP" "один глобальный WAN"
+check "clear failover scope" "$(scope all)" "applied"
+export NUXK_NATIVE_WARP_IFACE=Wireguard2
+touch "$ROOT/reject-backup-permit"
+if printf 'selected\n%s\n' "$mac_a" | sh "$SHIM" apply-horizon-scope >"$ROOT/out" 2>"$ROOT/err"; then
+    check "scope must fail when the backup permit is refused" "exit 0" "exit 1"
+fi
+check "backup permit failure rolls back the new policy and leaves devices alone" \
+    "$(test ! -f "$ROOT/managed" && test ! -f "$ROOT/active-wan-permits" && test ! -f "$ROOT/binding-$mac_a" && echo yes)" "yes"
+rm "$ROOT/reject-backup-permit"
+unset NUXK_NATIVE_WARP_IFACE
+rm "$ROOT/wan-config" "$ROOT/wan-routes"
 unset NUXK_NDMC SCOPE_TEST_ROOT
 export PATH="$BEFORE_SCOPE_PATH"
 

@@ -60,14 +60,15 @@
   }
   const COLORS: Record<string, string> = { nfqws2: 'var(--s1)', usque: 'var(--s2)', xray: 'var(--s3)' };
   const tunnelSeries = $derived(
-    Object.keys(h?.tunnels ?? {}).map((ifc) => {
-      const owner = (['usque', 'xray'] as EngineKind[]).find((k) => byKind.get(k)?.iface === ifc);
-      return {
-        label: owner ? `${owner === 'usque' ? 'WARP' : 'VLESS'} · ${ifc}` : ifc,
-        color: owner ? COLORS[owner] : 'var(--s1)',
+    (['usque', 'xray'] as const).flatMap((kind) => {
+      const ifc = tunnelOf(kind);
+      if (!ifc) return [];
+      return [{
+        label: `${kind === 'usque' ? 'WARP' : 'VLESS'} · ${ifc}`,
+        color: COLORS[kind],
         data: tunnelSum(ifc),
         fill: true,
-      };
+      }];
     }),
   );
 

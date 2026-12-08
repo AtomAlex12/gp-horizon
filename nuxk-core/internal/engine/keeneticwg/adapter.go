@@ -28,6 +28,7 @@ type Adapter struct {
 	writeProfileCommand func(context.Context, string) error
 	readInterface       func(context.Context, string) ([]byte, error)
 	inventory           func(context.Context) (map[string]nativeInterface, error)
+	manualInventory     func(context.Context) (map[string]nativeInterface, error)
 	configured          atomic.Bool
 	profileID           atomic.Pointer[string]
 }
@@ -38,7 +39,7 @@ func New(id, device string) *Adapter {
 	}
 	return &Adapter{
 		id: id, device: device, run: command, trace: cloudflare,
-		writeProfileCommand: writeNativeProfileCommand, readInterface: readNativeInterface,
+		writeProfileCommand: writeNativeProfileCommand, readInterface: readNativeInterface, manualInventory: readNativeInventory,
 	}
 }
 
@@ -77,12 +78,24 @@ func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 	info := engine.Info{Kind: a.Kind(), Iface: a.device, Health: engine.HealthDown,
 		Detail: map[string]string{"transport": plane.WarpAWG, "tunnel_state": "disconnected"}}
 	if a.Provisionable() {
-		if present, err := a.managedPresent(ctx); err != nil || !present {
+		present, err := a.managedPresent(ctx)
+		if err != nil {
 			return info, err
+		}
+		if !present {
+			info.Detail["native_admin_state"] = "missing"
+			return info, nil
 		}
 	}
 	out, err := a.run(ctx, "show interface "+a.id)
 	if err != nil {
+		if !a.Provisionable() {
+			if _, found, readErr := a.readNativeSlot(ctx); readErr == nil && !found {
+				a.profileID.Store(nil)
+				info.Detail["native_admin_state"] = "missing"
+				return info, nil
+			}
+		}
 		return info, err
 	}
 	var id, kind, state, online string
@@ -125,7 +138,10 @@ func (a *Adapter) Info(ctx context.Context) (engine.Info, error) {
 }
 
 func (a *Adapter) Preflight(ctx context.Context) error {
-	_, err := a.Info(ctx)
+	info, err := a.Info(ctx)
+	if err == nil && info.Detail["native_admin_state"] == "missing" {
+		return errNativeMissing
+	}
 	return err
 }
 
@@ -147,6 +163,9 @@ func (a *Adapter) set(ctx context.Context, enabled bool) error {
 	info, err := a.Info(ctx)
 	if err != nil || info.Running == enabled {
 		return err
+	}
+	if enabled && info.Detail["native_admin_state"] == "missing" {
+		return errNativeMissing
 	}
 	action := "down"
 	if enabled {

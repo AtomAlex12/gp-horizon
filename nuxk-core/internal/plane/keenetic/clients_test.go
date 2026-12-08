@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -101,6 +102,55 @@ func TestClientsDistinguishesEmptyInventoryFromMalformedReply(t *testing.T) {
 			}
 			if test.ok && (clients == nil || len(clients) != 0) {
 				t.Fatalf("Clients() = %#v; want empty non-nil list", clients)
+			}
+		})
+	}
+}
+
+func TestClientsCoalescesAddressesInSameSegment(t *testing.T) {
+	const homeHost = `{"mac":"02:00:00:00:00:01","name":"Pi","ip":"192.168.1.10","registered":true,"active":true,"access":"permit","interface":{"id":"Bridge0"}}`
+	const dockerHost = `{"mac":"02-00-00-00-00-01","name":"Pi","ip":"172.19.0.1","registered":true,"active":true,"access":"permit","interface":{"id":"Bridge0"}}`
+	for _, test := range []struct {
+		name       string
+		hosts      string
+		interfaces string
+		wantIP     string
+		wantError  bool
+	}{
+		{"LAN first", homeHost + "," + dockerHost, `{"Bridge0":{"address":"192.168.1.1","mask":"255.255.255.0"}}`, "192.168.1.10", false},
+		{"Docker first", dockerHost + "," + homeHost, `{"Bridge0":{"address":"192.168.1.1","mask":"255.255.255.0"}}`, "192.168.1.10", false},
+		{"different alias name", strings.Replace(dockerHost, "Pi", "Bridge", 1) + "," + homeHost, `{"Bridge0":{"address":"192.168.1.1","mask":"255.255.255.0"}}`, "192.168.1.10", false},
+		{"subnet unavailable", homeHost + "," + dockerHost, "", "", false},
+		{"different segment", homeHost + "," + strings.Replace(dockerHost, "Bridge0", "Bridge1", 1), "", "", true},
+		{"different access", homeHost + "," + strings.Replace(dockerHost, "permit", "deny", 1), "", "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/rci/show/ip/hotspot":
+					fmt.Fprintf(w, `{"host":[%s]}`, test.hosts)
+				case "/rci/show/interface":
+					if test.interfaces == "" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					fmt.Fprint(w, test.interfaces)
+				default:
+					t.Errorf("unexpected RCI request: %s", r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			got, err := New(server.URL).Clients(context.Background())
+			if test.wantError {
+				if err == nil {
+					t.Fatalf("Clients() = %+v, want conflict", got)
+				}
+				return
+			}
+			want := []Client{{ID: "02:00:00:00:00:01", Name: "Pi", IPv4: test.wantIP, Interface: "Bridge0"}}
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("Clients() = %+v, %v, want %+v", got, err, want)
 			}
 		})
 	}

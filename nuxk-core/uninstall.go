@@ -32,7 +32,7 @@ func cleanupHorizon(configPath string) error {
 	}
 	var clearPolicy func(context.Context) error
 	if script := cfg.Engines.Nfqws2; script != "" {
-		scope := nfqws2.New(script).DeviceScope(script)
+		scope := nfqws2.New(script).DeviceScope(script, "")
 		clearPolicy = func(ctx context.Context) error {
 			return scope.Apply(ctx, "all", nil)
 		}

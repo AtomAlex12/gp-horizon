@@ -53,6 +53,7 @@ func TestManagedSelectsFreeAndReopensOwned(t *testing.T) {
 		configured  bool
 	}{
 		{want: "Wireguard1"},
+		{saved: "Wireguard1", want: "Wireguard1"},
 		{saved: "Wireguard0"},
 	} {
 		a, err := newManaged(context.Background(), scenario.saved, read, supportedFirmware)
@@ -80,7 +81,7 @@ func TestManagedSelectsFreeAndReopensOwned(t *testing.T) {
 
 func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 	for _, failure := range []string{
-		"", "create rejected", "create response lost", "foreign after create", "mark rejected", "mark response lost",
+		"", "recreate manually configured slot", "create rejected", "create response lost", "foreign after create", "mark rejected", "mark response lost",
 		"mark ignored", "import response", "global priority rejected", "global priority ignored", "delete response", "wrong public key",
 		"WAN missing", "WAN tied", "tunnel as WAN", "WAN lost during import",
 		"initial priority rejected", "initial priority ignored",
@@ -111,6 +112,10 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 			a, err := newManaged(ctx, "", read, supportedFirmware)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if failure == "recreate manually configured slot" {
+				a = New("Wireguard1", "nwg1")
+				a.manualInventory = read
 			}
 			var writes []string
 			var address, mtu, asc, peer, endpoint, allowed, keepalive, global, actualKey string
@@ -167,6 +172,9 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 					}
 					return out, nil
 				case "show interface Wireguard1":
+					if _, present := inventory["Wireguard1"]; !present {
+						return "", errors.New("CLI Keenetic: exit status 123")
+					}
 					return "id: Wireguard1\ntype: Wireguard\nstate: down\n", nil
 				default:
 					t.Fatal("unexpected CLI command")
@@ -246,7 +254,7 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 			if failure == "foreign" {
 				inventory["Wireguard1"] = nativeInterface{Type: "Wireguard", Description: "Another"}
 			}
-			wantStageErr := failure != "" && failure != "delete response" && failure != "owner changed" && failure != "marker cleared"
+			wantStageErr := failure != "" && failure != "recreate manually configured slot" && failure != "delete response" && failure != "owner changed" && failure != "marker cleared"
 			if err := stage(); (err != nil) != wantStageErr || err != nil && strings.Contains(err.Error(), privateKey) {
 				t.Fatalf("unexpected stage result %v", err)
 			}
@@ -281,7 +289,7 @@ func TestManagedStageCreatesAndRestoresOnlyOwnedInterface(t *testing.T) {
 				t.Fatal("rollback retained the candidate or removed a foreign interface")
 			}
 			if inventory["Wireguard0"].Description != "Personal" ||
-				failure == "foreign" && len(writes) != 0 || !stillExists && (a.ProfileID() != "" || a.ProfileConfigured()) {
+				failure == "foreign" && len(writes) != 0 || !stillExists && (a.ProfileID() != "" || a.Provisionable() && a.ProfileConfigured()) {
 				t.Errorf("foreign or removed profile state changed (%d writes)", len(writes))
 			}
 		})

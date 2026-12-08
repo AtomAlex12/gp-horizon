@@ -610,8 +610,7 @@ func (m *Mux) changeWithProfile(ctx context.Context, p *plane.Manager, target st
 		})
 	}
 	if replaceNative {
-		provisioner, ok := next.(interface{ Provisionable() bool })
-		return p.ReplaceNativeWarpProfile(ctx, info.Iface, selection.nativeID, ok && provisioner.Provisionable(), transition)
+		return p.ReplaceNativeWarpProfile(ctx, info.Iface, selection.nativeID, true, transition)
 	}
 	return changeRouting(ctx, target, info.Iface, transition)
 }

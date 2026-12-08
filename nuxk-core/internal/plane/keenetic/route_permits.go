@@ -20,12 +20,13 @@ type horizonRoutePermitStore interface {
 	SaveJSON(name string, v any) error
 }
 
-// ConfigureHorizonRoutePermitStore records only permits created by Horizon.
-// The store is wired before the backend starts observing or applying routes.
-func (b *Backend) ConfigureHorizonRoutePermitStore(store horizonRoutePermitStore) {
+// ConfigureHorizonRoutePermits records only permits created by Horizon.
+// manualWireguard is the dedicated WARP interface explicitly configured by the administrator.
+func (b *Backend) ConfigureHorizonRoutePermits(store horizonRoutePermitStore, manualWireguard string) {
 	b.routeMu.Lock()
 	defer b.routeMu.Unlock()
 	b.routePermitStore = store
+	b.routePermitManualWireguard = manualWireguard
 }
 
 func routePermitInterface(name string) (string, bool) {
@@ -53,7 +54,8 @@ func (b *Backend) checkRoutePermitOwner(ctx context.Context, r plane.Route, name
 			return err
 		}
 		for _, iface := range ifaces {
-			if strings.EqualFold(iface.Name, name) && iface.Label == "Horizon-WARP-Managed" {
+			if strings.EqualFold(iface.Name, name) && strings.EqualFold(iface.Type, "Wireguard") &&
+				(iface.Label == "Horizon-WARP-Managed" || strings.EqualFold(name, b.routePermitManualWireguard)) {
 				return nil
 			}
 		}

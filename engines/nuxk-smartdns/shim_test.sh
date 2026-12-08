@@ -115,4 +115,14 @@ check "boot after down: nothing" sh -c "! sh '$SHIM' info | grep -q '^service.ru
 sh "$SHIM" up
 check "up" running
 
+# A failed WARP-only configuration must not revive the direct resolver.
+printf 'bind 192.168.1.1:53053\nserver-https https://9.9.9.9/dns-query\n' | sh "$SHIM" set-config >"$ROOT/out"
+check "direct resolver initially running" running
+if printf 'bind 192.168.1.1:53053\nnostart\n' | sh "$SHIM" set-config warp-only >"$ROOT/out" 2>"$ROOT/err"; then
+    check "failed WARP-only config refused" false
+fi
+check "failed WARP-only config left no direct resolver" sh -c "! sh '$SHIM' info | grep -q '^service.running 1'"
+check "old direct config not restored" test ! -f "$DIR/smartdns.conf"
+check "old direct resolver not started on boot" test ! -f "$DIR/on"
+
 exit $fail

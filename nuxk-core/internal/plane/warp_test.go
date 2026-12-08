@@ -463,3 +463,46 @@ func TestReconcilePreservesManualNativeRouteWhileAdoptionIsIncomplete(t *testing
 		t.Fatalf("unsafe reconcile: status=%+v, old DNS=%v, routes=%v", st, legacy.domains, b.obs.Routes)
 	}
 }
+
+func TestReplaceNativeWarpRecreatesDeletedTunnel(t *testing.T) {
+	ctx := t.Context()
+	for _, policy := range []string{"", "PolicyNuxk"} {
+		t.Run(policy, func(t *testing.T) {
+			b := &warpTestBackend{obs: Observed{
+				Groups:     map[string][]string{warpGroup: {"example.org"}},
+				Interfaces: map[string]bool{"OpkgTun0": true, "Wireguard1": true},
+				WarpPolicy: policy,
+			}}
+			m := NewManager(b, &jsonStore{}, Config{Apply: true, WarpNativeIface: "Wireguard0",
+				Ifaces: map[Mode]string{ModeWarp: "OpkgTun0"}})
+			if err := m.Store.SaveJSON(stateName, Desired{
+				WarpTransport: WarpAWG, WarpNativeIface: "Wireguard0",
+				Lists: []List{{Name: "WARP", Mode: ModeWarp, Domains: []string{"example.org"}}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			err := m.ReplaceNativeWarpProfile(ctx, "nwg0", "new", true,
+				func(prepare, bind, restore func(context.Context) error, commit func() error) error {
+					if err := prepare(ctx); err != nil {
+						return err
+					}
+					b.obs.Interfaces["Wireguard0"] = true
+					if err := bind(ctx); err != nil {
+						return err
+					}
+					delete(b.obs.Interfaces, "Wireguard0")
+					if err := restore(ctx); err != nil || len(b.obs.Routes) != 0 {
+						t.Fatalf("rollback restored a route to the deleted tunnel: %v, routes=%v", err, b.obs.Routes)
+					}
+					b.obs.Interfaces["Wireguard0"] = true
+					if err := bind(ctx); err != nil {
+						return err
+					}
+					return commit()
+				})
+			if err != nil || len(b.obs.Routes) != 1 || b.obs.Routes[0].Interface != "Wireguard0" || !b.obs.Interfaces["Wireguard1"] {
+				t.Fatalf("recreate failed: %v, routes=%v", err, b.obs.Routes)
+			}
+		})
+	}
+}

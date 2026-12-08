@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 const privateKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
@@ -37,7 +38,7 @@ func TestNativeImportUsesFirmwareCLI(t *testing.T) {
 		readImportedTestProfile(t, ctx, address, payload)
 		return "", nil
 	}
-	if err := a.importConfig(context.Background(), payload); err != nil {
+	if err := a.importConfig(context.Background(), payload, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -67,12 +68,14 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 	for _, sample := range []struct {
 		name, failure    string
 		managed          bool
+		slowReadback     bool
 		baseline, staged string
 	}{
 		{name: "explicit without priority"},
 		{name: "explicit with priority", baseline: "    ip global 77\n", staged: "    ip global 77\n"},
 		{name: "managed with internet access disabled", managed: true},
 		{name: "managed with priority", managed: true, baseline: "    ip global 77\n", staged: "    ip global 77\n"},
+		{name: "slow readback after import", slowReadback: true},
 		{name: "lost response", failure: "lost response"},
 		{name: "missing address and peer", failure: "missing address and peer"},
 	} {
@@ -91,6 +94,7 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 			asc := ""
 			global := sample.baseline
 			var pendingReadback bool
+			remainingSlowReads := 0
 			original := "[Interface]\nPrivateKey = " + privateKey + "\nAddress = 192.0.2.11/32\n"
 			tunnel := "Jc = 4\nJmin = 40\nJmax = 70\n[Peer]\nPublicKey = " + peerKey +
 				"\nEndpoint = 198.18.5.2:51500\nAllowedIPs = 0.0.0.0/0\n"
@@ -107,6 +111,9 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 						return "", errors.New("simulated lost response")
 					}
 					pendingReadback = true
+					if sample.slowReadback {
+						remainingSlowReads = 2
+					}
 					return "", nil
 				}
 				switch command {
@@ -115,6 +122,14 @@ func TestNativeProfileStageAndRestore(t *testing.T) {
 				case "show interface Wireguard0":
 					return "id: Wireguard0\ntype: Wireguard\nstate: down\npublic-key: " + publicKey + "\n", nil
 				case "show running-config":
+					if remainingSlowReads > 0 {
+						remainingSlowReads--
+						select {
+						case <-time.After(3480 * time.Millisecond):
+						case <-ctx.Done():
+							return "", ctx.Err()
+						}
+					}
 					if pendingReadback {
 						pendingReadback = false
 						return "interface Wireguard0\n    ip address 192.0.2.11/32\n    wireguard peer " + peerKey +

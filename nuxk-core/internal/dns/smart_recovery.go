@@ -25,8 +25,9 @@ func (s *Service) holdSmartWarp() {
 func (s *Service) smartWarpIface() string {
 	s.mu.Lock()
 	held := !s.smartDirectUntil.IsZero()
+	strict := s.set.Via == ViaWarp
 	s.mu.Unlock()
-	if held || s.sd == nil {
+	if (held && !strict) || s.sd == nil {
 		return ""
 	}
 	return s.sd.o.WarpIface()
@@ -35,7 +36,8 @@ func (s *Service) smartWarpIface() string {
 // Switch the configuration before restarting an unresponsive SmartDNS on
 // the same broken path. Direct DoH uses fixed IPs and verified TLS already.
 func (s *Service) fallbackSmart(ctx context.Context, cause error) error {
-	if s.smartWarpIface() == "" || s.Settings().Via == ViaDirect {
+	via := s.Settings().Via
+	if via == ViaDirect || via == ViaWarp || s.smartWarpIface() == "" {
 		return cause
 	}
 	s.holdSmartWarp()
@@ -50,7 +52,8 @@ func (s *Service) fallbackSmart(ctx context.Context, cause error) error {
 // not need a DNS lookup through the tunnel being repaired. Two successful
 // checks on separate ticks are required; failure starts another hold period.
 func (s *Service) recoverSmartWarp(ctx context.Context) {
-	if s.sd == nil || s.Settings().Via == ViaDirect {
+	via := s.Settings().Via
+	if s.sd == nil || via == ViaDirect || via == ViaWarp {
 		return
 	}
 	now := s.clock()

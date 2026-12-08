@@ -661,3 +661,47 @@ func TestSlowAnswersHandBack(t *testing.T) {
 		t.Fatalf("resumed: %+v", st)
 	}
 }
+
+func TestWarpDNSFailureKeepsProtectionAttached(t *testing.T) {
+	srv, _ := dohServer(t)
+	var upstreamCalls int
+	hook := &fakeHook{}
+	s := newService(t, srv, Options{
+		Hook:  hook,
+		Paths: func() []Path { return nil },
+		Transport: func(path Path) http.RoundTripper {
+			upstreamCalls++
+			return srv.Client().Transport
+		},
+	})
+	s.set.Enabled, s.set.Via = true, ViaWarp
+	s.attached = true
+	for range 4 {
+		s.tick(context.Background())
+	}
+	question, err := Query(42, "uncached.example", TypeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer, err := Parse(s.answer(question))
+	if err != nil || answer.Rcode != RcodeServFail {
+		t.Fatalf("DNS answer = %+v, %v, want SERVFAIL", answer, err)
+	}
+	if upstreamCalls != 0 || hook.count("detach") != 0 || !s.isAttached() || s.Status().Suspended {
+		t.Fatalf("WAN requests=%d, attached=%t, suspended=%t", upstreamCalls, s.isAttached(), s.Status().Suspended)
+	}
+}
+
+func TestEnablingWarpOnlyReattachesSuspendedDNSImmediately(t *testing.T) {
+	srv, _ := dohServer(t)
+	hook := &fakeHook{}
+	s := newService(t, srv, Options{Hook: hook})
+	s.set.Enabled = true
+	s.suspended = true
+
+	st, err := s.SetSettings(context.Background(), Settings{Enabled: true, Via: ViaWarp})
+	if err != nil || !st.Attached || st.Suspended || hook.count("attach") != 1 {
+		t.Fatalf("switch to WARP-only: attached=%t suspended=%t attach calls=%d err=%v",
+			st.Attached, st.Suspended, hook.count("attach"), err)
+	}
+}
