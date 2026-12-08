@@ -145,6 +145,8 @@ func (c SmartDNSConf) Render() string {
 	w("audit-size 524288")
 	w("audit-num 1")
 	if c.WarpOnly && c.Iface == "" {
+		// With no configured upstream SmartDNS loads the system's resolv.conf.
+		w("server 127.0.0.1:1 -exclude-default-group")
 		return b.String()
 	}
 	for _, r := range c.Resolvers {

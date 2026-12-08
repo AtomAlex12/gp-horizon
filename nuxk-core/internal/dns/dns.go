@@ -856,7 +856,13 @@ func (s *Service) resume() {
 	if err := s.start(); err != nil {
 		s.setErr(err.Error())
 	}
-	if s.o.Hook != nil && s.Settings().Via != ViaWarp {
+	if s.o.Hook != nil && s.Settings().Via == ViaWarp {
+		if err := s.registerStrictResolver(context.Background()); err != nil {
+			s.setErr(err.Error())
+		}
+		return
+	}
+	if s.o.Hook != nil {
 		s.mu.Lock()
 		s.attached = true
 		s.mu.Unlock()
@@ -959,13 +965,10 @@ func (s *Service) tick(ctx context.Context) {
 	switch {
 	case strict && err != nil:
 		if (!attached || suspended) && s.o.Hook != nil {
-			if aerr := s.registerResolver(ctx); aerr != nil {
+			if aerr := s.registerStrictResolver(ctx); aerr != nil {
 				s.setErr(aerr.Error())
 				return
 			}
-			s.mu.Lock()
-			s.suspended = false
-			s.mu.Unlock()
 		}
 		s.setErr("DNS через WARP недоступен: " + err.Error())
 	case err != nil && attached && (fails >= 3 || first):
@@ -1113,6 +1116,16 @@ func (s *Service) registerResolver(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	s.attached, s.owe = true, false
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Service) registerStrictResolver(ctx context.Context) error {
+	if err := s.registerResolver(ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.suspended = false
 	s.mu.Unlock()
 	return nil
 }
@@ -1295,6 +1308,12 @@ func (s *Service) SetSettings(ctx context.Context, set Settings) (Status, error)
 		}
 		s.stopAll(ctx)
 		s.cache.flush()
+	}
+	if err == nil && set.Enabled && set.Via == ViaWarp && !s.isAttached() {
+		err = s.registerStrictResolver(ctx)
+		if err != nil {
+			s.setErr(err.Error())
+		}
 	}
 	if !set.Cache && was.Cache {
 		s.cache.flush()

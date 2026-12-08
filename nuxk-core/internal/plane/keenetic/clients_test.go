@@ -119,6 +119,7 @@ func TestClientsCoalescesAddressesInSameSegment(t *testing.T) {
 	}{
 		{"LAN first", homeHost + "," + dockerHost, `{"Bridge0":{"address":"192.168.1.1","mask":"255.255.255.0"}}`, "192.168.1.10", false},
 		{"Docker first", dockerHost + "," + homeHost, `{"Bridge0":{"address":"192.168.1.1","mask":"255.255.255.0"}}`, "192.168.1.10", false},
+		{"different alias name", strings.Replace(dockerHost, "Pi", "Bridge", 1) + "," + homeHost, `{"Bridge0":{"address":"192.168.1.1","mask":"255.255.255.0"}}`, "192.168.1.10", false},
 		{"subnet unavailable", homeHost + "," + dockerHost, "", "", false},
 		{"different segment", homeHost + "," + strings.Replace(dockerHost, "Bridge0", "Bridge1", 1), "", "", true},
 		{"different access", homeHost + "," + strings.Replace(dockerHost, "permit", "deny", 1), "", "", true},

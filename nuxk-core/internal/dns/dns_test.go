@@ -691,3 +691,17 @@ func TestWarpDNSFailureKeepsProtectionAttached(t *testing.T) {
 		t.Fatalf("WAN requests=%d, attached=%t, suspended=%t", upstreamCalls, s.isAttached(), s.Status().Suspended)
 	}
 }
+
+func TestEnablingWarpOnlyReattachesSuspendedDNSImmediately(t *testing.T) {
+	srv, _ := dohServer(t)
+	hook := &fakeHook{}
+	s := newService(t, srv, Options{Hook: hook})
+	s.set.Enabled = true
+	s.suspended = true
+
+	st, err := s.SetSettings(context.Background(), Settings{Enabled: true, Via: ViaWarp})
+	if err != nil || !st.Attached || st.Suspended || hook.count("attach") != 1 {
+		t.Fatalf("switch to WARP-only: attached=%t suspended=%t attach calls=%d err=%v",
+			st.Attached, st.Suspended, hook.count("attach"), err)
+	}
+}

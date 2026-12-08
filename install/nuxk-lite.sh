@@ -446,10 +446,10 @@ keep_prev() {
     [ -x "$R$P_BIN" ] || return 0
     rm -rf "$R$P_PREV" && mkdir -p "$R$P_PREV" || return 1
     cp -f "$R$P_BIN" "$R$P_PREV/nuxk-core" || return 1
-    [ -f "$R$P_INIT" ] && cp -f "$R$P_INIT" "$R$P_PREV/S99nuxk-core"
-    [ -f "$R$P_SHIM" ] && cp -f "$R$P_SHIM" "$R$P_PREV/S51nfqws2-nuxk"
-    [ -f "$R$P_XRAY_INIT" ] && cp -f "$R$P_XRAY_INIT" "$R$P_PREV/S52xray-nuxk"
-    [ -f "$R$P_SMARTDNS_INIT" ] && cp -f "$R$P_SMARTDNS_INIT" "$R$P_PREV/S53smartdns-nuxk"
+    if [ -f "$R$P_INIT" ]; then cp -f "$R$P_INIT" "$R$P_PREV/S99nuxk-core" || return 1; fi
+    if [ -f "$R$P_SHIM" ]; then cp -f "$R$P_SHIM" "$R$P_PREV/S51nfqws2-nuxk" || return 1; fi
+    if [ -f "$R$P_XRAY_INIT" ]; then cp -f "$R$P_XRAY_INIT" "$R$P_PREV/S52xray-nuxk" || return 1; fi
+    if [ -f "$R$P_SMARTDNS_INIT" ]; then cp -f "$R$P_SMARTDNS_INIT" "$R$P_PREV/S53smartdns-nuxk" || return 1; fi
     if [ -f "$R$P_AWG" ]; then
         cp -p "$R$P_AWG" "$R$P_PREV/warp-awg-device" || return 1
     else
@@ -462,7 +462,7 @@ keep_prev() {
             : >"$R$P_PREV/no-warpscout" || return 1
         fi
     fi
-    [ -d "$R$P_WEB" ] && cp -R "$R$P_WEB" "$R$P_PREV/web"
+    if [ -d "$R$P_WEB" ]; then cp -R "$R$P_WEB" "$R$P_PREV/web" || return 1; fi
     return 0
 }
 
@@ -502,7 +502,9 @@ rollback() {
     dns_detach
     cp -f "$R$P_PREV/nuxk-core" "$R$P_BIN" && chmod 755 "$R$P_BIN" || return 1
     for f in "S99nuxk-core:$P_INIT" "S51nfqws2-nuxk:$P_SHIM" "S52xray-nuxk:$P_XRAY_INIT" "S53smartdns-nuxk:$P_SMARTDNS_INIT"; do
-        [ -f "$R$P_PREV/${f%%:*}" ] && cp -f "$R$P_PREV/${f%%:*}" "$R${f#*:}" && chmod 755 "$R${f#*:}"
+        if [ -f "$R$P_PREV/${f%%:*}" ]; then
+            cp -f "$R$P_PREV/${f%%:*}" "$R${f#*:}" && chmod 755 "$R${f#*:}" || return 1
+        fi
     done
     if [ -f "$R$P_PREV/warp-awg-device" ]; then
         cp -p "$R$P_PREV/warp-awg-device" "$R$P_AWG.new" && mv -f "$R$P_AWG.new" "$R$P_AWG" || return 1
@@ -514,7 +516,9 @@ rollback() {
     elif [ -f "$R$P_PREV/no-warpscout" ] && scout_target_ok; then
         rm -f "$R$P_SCOUT" || return 1
     fi
-    [ -d "$R$P_PREV/web" ] && rm -rf "$R$P_WEB" && cp -R "$R$P_PREV/web" "$R$P_WEB"
+    if [ -d "$R$P_PREV/web" ]; then
+        rm -rf "$R$P_WEB" && cp -R "$R$P_PREV/web" "$R$P_WEB" || return 1
+    fi
     # shellcheck disable=SC2086
     env $AGENT_ENV "$R$P_INIT" restart >/dev/null 2>&1
     healthy

@@ -66,15 +66,22 @@ func (b *Backend) Clients(ctx context.Context) ([]Client, error) {
 	for id, hosts := range hostsByID {
 		client := hosts[0].client(id)
 		if len(hosts) > 1 {
-			addresses := make(map[string]bool)
+			addresses := make(map[string]string)
+			commonName := client.Name
 			for _, host := range hosts {
 				entry := host.client(id)
 				if client.Interface == "" || client.Interface != entry.Interface ||
-					client.Name != entry.Name || host.Access != hosts[0].Access {
+					host.Access != hosts[0].Access {
 					return nil, errors.New("RCI show/ip/hotspot: duplicate registered client")
 				}
+				if entry.Name != commonName {
+					commonName = id
+				}
 				if entry.IPv4 != "" {
-					addresses[entry.IPv4] = true
+					previous := addresses[entry.IPv4]
+					if previous == "" || previous == id || (entry.Name != id && entry.Name < previous) {
+						addresses[entry.IPv4] = entry.Name
+					}
 				}
 			}
 			client.IPv4 = ""
@@ -94,6 +101,10 @@ func (b *Backend) Clients(ctx context.Context) ([]Client, error) {
 					}
 				}
 				client.IPv4 = interfaces[client.Interface].uniqueLocalAddress(addresses)
+			}
+			client.Name = commonName
+			if name := addresses[client.IPv4]; name != "" {
+				client.Name = name
 			}
 		}
 		clients = append(clients, client)
@@ -128,7 +139,7 @@ type clientInterface struct {
 }
 
 // A hotspot row can carry an address learned from outside its recorded LAN.
-func (iface clientInterface) uniqueLocalAddress(addresses map[string]bool) string {
+func (iface clientInterface) uniqueLocalAddress(addresses map[string]string) string {
 	address, err := netip.ParseAddr(iface.Address)
 	mask := net.ParseIP(iface.Mask).To4()
 	if err != nil || !address.Is4() || mask == nil {

@@ -425,8 +425,8 @@ func TestSmartDNSConfiguredAfterStart(t *testing.T) {
 	s.set.Enabled, s.set.Engine, s.set.Via = true, EngineSmartDNS, ViaWarp
 	s.mu.Unlock()
 
-	s.tick(context.Background()) // No WARP: no upstream.
-	if !strings.HasPrefix(f.calls(), "set-config") || strings.Contains(f.conf(), "server-https") {
+	s.tick(context.Background()) // No WARP: the explicit upstream stays on loopback.
+	if !strings.HasPrefix(f.calls(), "set-config") || strings.Contains(f.conf(), "server-https") || !strings.Contains(f.conf(), "server 127.0.0.1:1 -exclude-default-group\n") {
 		t.Fatalf("calls %q conf\n%s", f.calls(), f.conf())
 	}
 	warp = "opkgtun0" // connected: through it
