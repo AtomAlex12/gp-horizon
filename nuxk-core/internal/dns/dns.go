@@ -58,7 +58,7 @@ var Catalog = []Resolver{
 const (
 	ViaAuto   = "auto"   // VLESS, then WARP, then straight
 	ViaVless  = "vless"  // VLESS, straight if it's down
-	ViaWarp   = "warp"   // WARP, straight if it's down
+	ViaWarp   = "warp"   // WARP only
 	ViaDirect = "direct" // straight to the resolvers (DoH is still encrypted)
 
 	PathDirect = "direct"
@@ -148,6 +148,8 @@ type Service struct {
 	o      Options
 	st     Store
 	scoped func([]byte) []byte
+
+	operations sync.Mutex // settings changes and recovery may restart the resolver
 
 	mu        sync.Mutex
 	set       Settings
@@ -282,7 +284,7 @@ func (s *Service) startSmart(ctx context.Context) error {
 	if !s.sd.installed() {
 		return ErrNoSmartDNS
 	}
-	if err := s.sd.apply(ctx, s.smartConf()); err != nil {
+	if err := s.sd.apply(ctx, s.smartConf(), s.Settings().Via == ViaWarp); err != nil {
 		s.sd.note(false, err.Error())
 		return fmt.Errorf("SmartDNS не запустился: %w", err)
 	}
@@ -574,6 +576,8 @@ func (s *Service) cacheOn() bool {
 // FlushCache forgets every kept answer (the counters stay).
 // With SmartDNS: restarted — its cache lives only in its memory.
 func (s *Service) FlushCache(ctx context.Context) (Status, error) {
+	s.operations.Lock()
+	defer s.operations.Unlock()
 	s.cache.flush()
 	if s.engine() == EngineSmartDNS && s.Settings().Enabled {
 		if err := s.sd.restart(ctx); err != nil {
@@ -613,10 +617,13 @@ func (s *Service) order() []Path {
 	var ps []Path
 	if via != ViaDirect {
 		for _, p := range s.o.Paths() {
-			if via == ViaAuto || p.Name == via {
+			if (via == ViaAuto || p.Name == via) && (via != ViaWarp || p.Iface != "") {
 				ps = append(ps, p)
 			}
 		}
+	}
+	if via == ViaWarp {
+		return ps
 	}
 	return append(ps, Path{Name: PathDirect})
 }
@@ -670,6 +677,9 @@ func (s *Service) resolve(ctx context.Context, q []byte) ([]byte, string, error)
 	}
 	if last == nil {
 		last = errors.New("нет ни одного DoH-сервера")
+		if s.Settings().Via == ViaWarp {
+			last = errors.New("WARP недоступен")
+		}
 	}
 	return nil, "", last
 }
@@ -835,16 +845,18 @@ func (s *Service) Run(ctx context.Context) {
 // hands DNS back: on 10.10.2026 after a reboot the firmware's internet check,
 // which pings names, waited for DNS; DNS (nuxk) waited for the internet.
 func (s *Service) resume() {
+	s.operations.Lock()
+	defer s.operations.Unlock()
 	if !s.Settings().Enabled {
 		return
 	}
-	if s.engine() == EngineSmartDNS {
+	if s.engine() == EngineSmartDNS && s.Settings().Via != ViaWarp {
 		s.holdSmartWarp() // bootstrap must not depend on a saved WARP binding
 	}
 	if err := s.start(); err != nil {
 		s.setErr(err.Error())
 	}
-	if s.o.Hook != nil {
+	if s.o.Hook != nil && s.Settings().Via != ViaWarp {
 		s.mu.Lock()
 		s.attached = true
 		s.mu.Unlock()
@@ -862,9 +874,13 @@ var slowAnswer = 1500 * time.Millisecond
 const smartRestartGap = 5 * time.Minute
 
 func (s *Service) tick(ctx context.Context) {
+	s.operations.Lock()
+	defer s.operations.Unlock()
+	set := s.Settings()
+	strict := set.Enabled && set.Via == ViaWarp
 	// a detach Keenetic refused comes first: protection on or off, the
 	// router mustn't keep asking a forwarder that's on its way out
-	if s.owing() {
+	if !strict && s.owing() {
 		if err := s.detach(ctx); err != nil {
 			s.setErr(err.Error() + " — DNS nuxk продолжает отвечать, повторю через 30 с")
 			return
@@ -888,7 +904,7 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	smart := s.engine() == EngineSmartDNS
 	if smart {
-		if s.sd.configuredIface() != "" && s.sd.o.WarpIface() == "" {
+		if !strict && s.sd.configuredIface() != "" && s.sd.o.WarpIface() == "" {
 			s.holdSmartWarp() // also hold after a failed engine probe or a disappearing interface
 		}
 		s.recoverSmartWarp(ctx)
@@ -941,6 +957,17 @@ func (s *Service) tick(ctx context.Context) {
 		slog.Warn("dns: answers badly", "engine", s.engine(), "err", err)
 	}
 	switch {
+	case strict && err != nil:
+		if (!attached || suspended) && s.o.Hook != nil {
+			if aerr := s.registerResolver(ctx); aerr != nil {
+				s.setErr(aerr.Error())
+				return
+			}
+			s.mu.Lock()
+			s.suspended = false
+			s.mu.Unlock()
+		}
+		s.setErr("DNS через WARP недоступен: " + err.Error())
 	case err != nil && attached && (fails >= 3 || first):
 		if derr := s.detach(ctx); derr != nil {
 			s.setErr("nuxk отвечает плохо, а отдать DNS роутеру не удалось — повторю через 30 с: " + derr.Error())
@@ -965,6 +992,8 @@ func (s *Service) tick(ctx context.Context) {
 				slog.Info("dns: answers well again — the router asks nuxk again")
 			}
 		}
+	case strict && err == nil:
+		s.setErr("")
 	}
 }
 
@@ -1075,9 +1104,7 @@ func (s *Service) lookupWarm(ctx context.Context) error {
 	return err
 }
 
-// attach adds the forwarder to the DNS proxy and makes sure the router still
-// answers — if it doesn't, takes it back at once.
-func (s *Service) attach(ctx context.Context) error {
+func (s *Service) registerResolver(ctx context.Context) error {
 	if s.o.Hook == nil {
 		return ErrNoHook
 	}
@@ -1085,9 +1112,18 @@ func (s *Service) attach(ctx context.Context) error {
 		return fmt.Errorf("роутер не принял DNS nuxk: %w", err)
 	}
 	s.mu.Lock()
-	s.attached = true
+	s.attached, s.owe = true, false
 	s.mu.Unlock()
-	if _, err := s.routerLookup(ctx, "cloudflare.com"); err != nil {
+	return nil
+}
+
+// attach probes the proxy after registering the forwarder. A WARP-only
+// resolver stays registered even if the proxy cannot answer immediately.
+func (s *Service) attach(ctx context.Context) error {
+	if err := s.registerResolver(ctx); err != nil {
+		return err
+	}
+	if _, err := s.routerLookup(ctx, "cloudflare.com"); err != nil && s.Settings().Via != ViaWarp {
 		if derr := s.detach(ctx); derr != nil {
 			return fmt.Errorf("после подключения DNS роутера не ответил (%v), а отключить обратно не удалось (%v) — повторю при следующей проверке", err, derr)
 		}
@@ -1204,6 +1240,8 @@ func (s *Service) Settings() Settings {
 // still answer — otherwise nothing changes. Turning off takes it back and
 // forgets the cache, as does turning the cache off.
 func (s *Service) SetSettings(ctx context.Context, set Settings) (Status, error) {
+	s.operations.Lock()
+	defer s.operations.Unlock()
 	was := s.Settings()
 	if set.Via == "" {
 		set.Via = was.Via

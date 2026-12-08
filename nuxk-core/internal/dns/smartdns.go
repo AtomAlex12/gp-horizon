@@ -98,7 +98,8 @@ type SmartDNSConf struct {
 	Listen    string     // 192.168.1.1:53053
 	Allow     []string   // who may ask: the router itself
 	Resolvers []Resolver // DoH servers, reached at their first address
-	Iface     string     // through WARP ("" = straight)
+	Iface     string     // through WARP ("" = straight unless WarpOnly)
+	WarpOnly  bool
 	Cache     bool
 	Dir       string // the log and the audit log
 }
@@ -110,6 +111,7 @@ func (c SmartDNSConf) Render() string {
 	w := func(f string, a ...any) { fmt.Fprintf(&b, f+"\n", a...) }
 	w("# nuxk — written by nuxk-core from the panel's settings; edits here are lost")
 	w("server-name nuxk")
+	w("ca-file /opt/etc/ssl/certs/ca-certificates.crt")
 	w("bind %s", c.Listen)
 	w("bind-tcp %s", c.Listen)
 	// only the router asks: devices ask its DNS proxy, where domain routing lives
@@ -142,6 +144,9 @@ func (c SmartDNSConf) Render() string {
 	w("audit-file %s/audit.log", c.Dir)
 	w("audit-size 524288")
 	w("audit-num 1")
+	if c.WarpOnly && c.Iface == "" {
+		return b.String()
+	}
 	for _, r := range c.Resolvers {
 		if len(r.IPs) == 0 {
 			continue
@@ -155,7 +160,7 @@ func (c SmartDNSConf) Render() string {
 			w("server-https %s %s", u, opts)
 		}
 	}
-	if c.Iface != "" {
+	if c.Iface != "" && !c.WarpOnly {
 		// asked only when the servers through WARP haven't answered
 		for _, r := range c.Resolvers {
 			if len(r.IPs) == 0 {
@@ -221,7 +226,7 @@ func (d *smartDNS) run(ctx context.Context, stdin string, args ...string) (strin
 
 // apply: SmartDNS running with this configuration — written and restarted
 // only if it changed; the script takes the old one back if it won't start.
-func (d *smartDNS) apply(ctx context.Context, conf string) error {
+func (d *smartDNS) apply(ctx context.Context, conf string, strict bool) error {
 	d.operations.Lock()
 	defer d.operations.Unlock()
 	d.mu.Lock()
@@ -231,7 +236,16 @@ func (d *smartDNS) apply(ctx context.Context, conf string) error {
 		_, err := d.run(ctx, "", "up") // already running: nothing happens
 		return err
 	}
-	if _, err := d.run(ctx, conf, "set-config"); err != nil {
+	args := []string{"set-config"}
+	if strict {
+		args = append(args, "warp-only")
+	}
+	if _, err := d.run(ctx, conf, args...); err != nil {
+		if strict {
+			d.mu.Lock()
+			d.applied = ""
+			d.mu.Unlock()
+		}
 		return err
 	}
 	d.mu.Lock()
@@ -431,7 +445,7 @@ func (s *Service) smartConf() string {
 	}
 	return SmartDNSConf{
 		Listen: s.o.Listen, Allow: allow, Resolvers: rs, Iface: iface,
-		Cache: set.Cache, Dir: s.sd.o.Dir,
+		Cache: set.Cache, Dir: s.sd.o.Dir, WarpOnly: set.Via == ViaWarp,
 	}.Render()
 }
 
@@ -444,7 +458,10 @@ func (s *Service) smartState() *SmartDNSState {
 	// Report the last successfully applied configuration, not a requested
 	// fallback that the init script may have failed to apply.
 	st.Iface = s.sd.configuredIface()
-	st.Fallback = st.Iface != ""
+	d := s.sd
+	d.mu.Lock()
+	st.Fallback = strings.Contains(d.applied, " -fallback")
+	d.mu.Unlock()
 	return st
 }
 

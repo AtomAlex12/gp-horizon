@@ -490,6 +490,13 @@ func (a *Adapter) StageNativeProfile(ctx context.Context, id, protocol string, c
 		}
 	}
 	baseline, err := a.readNativeProfile(ctx)
+	if err != nil && !a.Provisionable() {
+		if _, found, readErr := a.readNativeSlot(ctx); readErr == nil && !found {
+			a.profileID.Store(nil)
+			stage, restore = a.stageManagedCreation(ctx, id, config, target)
+			return stage, restore, nil
+		}
+	}
 	if err != nil || !validNativeEndpoint(baseline.endpoint) || len(baseline.allowed) == 0 {
 		return nil, nil, errNativeSnapshot
 	}
@@ -518,7 +525,7 @@ func (a *Adapter) StageNativeProfile(ctx context.Context, id, protocol string, c
 			return errNativeIdentity
 		}
 		attempted = true
-		if err := a.applyImportedProfile(ctx, config, target, baseline.global); err != nil {
+		if err := a.applyImportedProfile(ctx, config, target, baseline.global, a.Provisionable()); err != nil {
 			return err
 		}
 		a.profileID.Store(&id)

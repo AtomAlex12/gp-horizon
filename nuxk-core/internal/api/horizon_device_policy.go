@@ -79,9 +79,20 @@ func (s *DeviceScopes) ConfigureSelectedHorizon(apply func(context.Context, []st
 	s.horizonSelected = true
 }
 
+func horizonExclusionsWithDenied(excluded []string, devices []keenetic.Client) []string {
+	result := slices.Clone(excluded)
+	for _, device := range devices {
+		if device.AccessDenied && !slices.Contains(result, device.ID) {
+			result = append(result, device.ID)
+		}
+	}
+	slices.Sort(result)
+	return result
+}
+
 func (s *DeviceScopes) desiredMembers(excluded []string, devices []keenetic.Client) []string {
 	if s.horizonSelected {
-		return complementHorizonClients(devices, excluded)
+		return complementHorizonClients(devices, horizonExclusionsWithDenied(excluded, devices))
 	}
 	return excluded
 }
@@ -258,6 +269,9 @@ func (d Deps) handleHorizonDevicePolicy(w http.ResponseWriter, r *http.Request) 
 		view.Excluded = proposedExclusions(legacy)
 		view.Legacy = legacy.Mode != "all"
 	}
+	if s.horizonSelected {
+		view.Excluded = horizonExclusionsWithDenied(view.Excluded, legacy.Devices)
+	}
 	if r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, view)
 		return
@@ -292,7 +306,11 @@ func (d Deps) handleHorizonDevicePolicy(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "bad_device_policy", "Выберите зарегистрированные устройства без повторов")
 		return
 	}
-	slices.Sort(next.Excluded)
+	if s.horizonSelected {
+		next.Excluded = horizonExclusionsWithDenied(next.Excluded, legacy.Devices)
+	} else {
+		slices.Sort(next.Excluded)
+	}
 	if current.members() != nil && slices.Equal(view.Excluded, next.Excluded) && warning == "" && (!s.horizonSelected || current.Selected != nil) {
 		writeJSON(w, http.StatusOK, view)
 		return

@@ -23,6 +23,7 @@ type routeScopeFirmware struct {
 	permits        map[string]bool
 	failSave       bool
 	nonGlobal      string
+	interfaces     map[string]map[string]string
 }
 
 func routeScopeBackend(t *testing.T, fw *routeScopeFirmware) *Backend {
@@ -37,8 +38,14 @@ func (f *routeScopeFirmware) serve(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/rci/show/version":
 		reply(map[string]string{"release": "5.02.C.0.0-2"})
-	case "/rci/object-group/fqdn", "/rci/show/interface":
+	case "/rci/object-group/fqdn":
 		reply(map[string]any{})
+	case "/rci/show/interface":
+		if f.interfaces == nil {
+			reply(map[string]any{})
+		} else {
+			reply(f.interfaces)
+		}
 	case "/rci/dns-proxy":
 		reply(rciDNSProxy{Route: f.global})
 	case "/rci/ip/policy":
@@ -202,12 +209,12 @@ func TestHorizonRoutePolicyKeepsForeignPermitsAndRestoresOwnedAfterRestart(t *te
 		t.Fatal(err)
 	}
 	backend := routeScopeBackend(t, fw)
-	backend.ConfigureHorizonRoutePermitStore(store)
+	backend.ConfigureHorizonRoutePermits(store, "")
 	if err := backend.SetHorizonRoutePolicy(ctx, true); err != nil {
 		t.Fatal(err)
 	}
 	restarted := routeScopeBackend(t, fw)
-	restarted.ConfigureHorizonRoutePermitStore(store)
+	restarted.ConfigureHorizonRoutePermits(store, "")
 	if err := restarted.SetHorizonRoutePolicy(ctx, true); err != nil {
 		t.Fatal(err)
 	}
@@ -227,6 +234,45 @@ func TestHorizonRoutePolicyKeepsForeignPermitsAndRestoresOwnedAfterRestart(t *te
 	}
 	if fw.permits[warp.Interface] || !fw.permits[vless.Interface] {
 		t.Fatalf("restart lost permit ownership: %v", fw.permits)
+	}
+}
+
+func TestHorizonRoutePolicyWireguardOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, configured, kind, description string
+		allowed                             bool
+	}{
+		{name: "manually dedicated", configured: "Wireguard0", kind: "Wireguard", allowed: true},
+		{name: "foreign interface", configured: "Wireguard1", kind: "Wireguard"},
+		{name: "wrong interface type", configured: "Wireguard0", kind: "Bridge"},
+		{name: "managed interface", kind: "Wireguard", description: "Horizon-WARP-Managed", allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			warp := plane.Route{Group: "nuxk-warp", Interface: "Wireguard0", Auto: true}
+			fw := &routeScopeFirmware{
+				global: []plane.Route{warp},
+				interfaces: map[string]map[string]string{
+					"Wireguard0": {"interface-name": "Wireguard0", "type": tc.kind, "description": tc.description},
+				},
+			}
+			backend := routeScopeBackend(t, fw)
+			backend.ConfigureHorizonRoutePermits(nil, tc.configured)
+			err := backend.SetHorizonRoutePolicy(ctx, true)
+			if !tc.allowed {
+				if err == nil || !strings.Contains(err.Error(), "не владеет разрешением") || len(fw.changes) != 0 {
+					t.Fatalf("unowned interface was not refused before writes: err=%v, writes=%v", err, fw.changes)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(fw.policy, []plane.Route{warp}) || !fw.permits["Wireguard0"] {
+				t.Fatalf("could not move the WARP route: err=%v, scoped=%v, permits=%v", err, fw.policy, fw.permits)
+			}
+			if err := backend.SetHorizonRoutePolicy(ctx, false); err != nil ||
+				!slices.Equal(fw.global, []plane.Route{warp}) || fw.permits["Wireguard0"] {
+				t.Fatalf("could not restore the WARP route: err=%v, global=%v, permits=%v", err, fw.global, fw.permits)
+			}
+		})
 	}
 }
 

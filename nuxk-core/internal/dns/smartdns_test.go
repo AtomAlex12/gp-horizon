@@ -19,6 +19,7 @@ func TestSmartDNSConf(t *testing.T) {
 	}
 	got := c.Render()
 	for _, want := range []string{
+		"ca-file /opt/etc/ssl/certs/ca-certificates.crt\n",
 		"bind 192.168.1.1:53053\n",
 		"bind-tcp 192.168.1.1:53053\n",
 		"acl-enable yes\nclient-rules 192.168.1.1/32\nclient-rules 127.0.0.1/32\n",
@@ -142,7 +143,7 @@ fi
 	first, second := make(chan error, 1), make(chan error, 1)
 	release := filepath.Join(dir, "release")
 	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
-	go func() { first <- d.apply(request, "first\n") }()
+	go func() { first <- d.apply(request, "first\n", false) }()
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
 			break
@@ -154,7 +155,7 @@ fi
 		}
 	}
 	disconnect()
-	go func() { second <- d.apply(ctx, "second\n") }()
+	go func() { second <- d.apply(ctx, "second\n", false) }()
 	select {
 	case err := <-second:
 		t.Fatalf("second apply returned before the first finished: %v", err)
@@ -424,13 +425,13 @@ func TestSmartDNSConfiguredAfterStart(t *testing.T) {
 	s.set.Enabled, s.set.Engine, s.set.Via = true, EngineSmartDNS, ViaWarp
 	s.mu.Unlock()
 
-	s.tick(context.Background()) // WARP not connected yet: straight
-	if !strings.HasPrefix(f.calls(), "set-config") || strings.Contains(f.conf(), "-interface") {
+	s.tick(context.Background()) // No WARP: no upstream.
+	if !strings.HasPrefix(f.calls(), "set-config") || strings.Contains(f.conf(), "server-https") {
 		t.Fatalf("calls %q conf\n%s", f.calls(), f.conf())
 	}
 	warp = "opkgtun0" // connected: through it
 	s.tick(context.Background())
-	if strings.Count(f.calls(), "set-config") != 2 || !strings.Contains(f.conf(), "-interface opkgtun0") {
+	if strings.Count(f.calls(), "set-config") != 2 || (!strings.Contains(f.conf(), "-interface opkgtun0") || strings.Contains(f.conf(), "-fallback")) {
 		t.Fatalf("calls %q conf\n%s", f.calls(), f.conf())
 	}
 	s.tick(context.Background()) // nothing changed: left alone

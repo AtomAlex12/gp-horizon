@@ -50,14 +50,14 @@ func checkVersion(ctx context.Context, run func(context.Context, string) (string
 
 // importConfig gives the firmware's importer a short-lived URL for the
 // tunnel profile. The file is never written out or served on the LAN.
-func (a *Adapter) importConfig(ctx context.Context, config []byte) error {
+func (a *Adapter) importConfig(ctx context.Context, config []byte, managed bool) error {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return errNativeWrite
 	}
 	nonce := rand.Text()
 	path := "/" + nonce + ".conf"
-	if a.Provisionable() {
+	if managed {
 		// NDMS uses the configuration filename as the interface description.
 		// Keep the ownership marker stable and the private URL unguessable.
 		path = "/" + nonce + "/" + managedDescription + ".conf"
@@ -103,20 +103,20 @@ func (a *Adapter) importConfig(ctx context.Context, config []byte) error {
 	}
 }
 
-func (a *Adapter) applyImportedProfile(ctx context.Context, config []byte, target nativeProfile, stagedGlobal string) error {
-	if err := a.importConfig(ctx, tunnelImportConfig(config)); err != nil {
+func (a *Adapter) applyImportedProfile(ctx context.Context, config []byte, target nativeProfile, stagedGlobal string, managed bool) error {
+	if err := a.importConfig(ctx, tunnelImportConfig(config), managed); err != nil {
 		return err
 	}
 	// An acknowledgement and a completed download can precede the NDMS
 	// running-config update. Wait for readback before the mux can start it.
-	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	readbackCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		actual, err := a.readNativeProfile(ctx)
+		actual, err := a.readNativeProfile(readbackCtx)
 		if err == nil && matchesImportedProfile(target, actual) {
-			status, err := a.nativeStatus(ctx)
+			status, err := a.nativeStatus(readbackCtx)
 			if err == nil {
 				if !sameNativeRegistration(target, actual, status) {
 					return errNativeIdentity
@@ -133,7 +133,7 @@ func (a *Adapter) applyImportedProfile(ctx context.Context, config []byte, targe
 			}
 		}
 		select {
-		case <-ctx.Done():
+		case <-readbackCtx.Done():
 			return errNativeSnapshot
 		case <-tick.C:
 		}

@@ -86,7 +86,7 @@ func TestDeviceScopeWaitsForStrategyWrite(t *testing.T) {
 	ctx := context.Background()
 	strategy := blockingStrategyRunner{entered: make(chan struct{}), release: make(chan struct{})}
 	a := Adapter{x: &strategy}
-	scope := a.DeviceScope("adapter-path")
+	scope := a.DeviceScope("adapter-path", "")
 	scopeCall := make(notifyingScopeRunner)
 	scope.runner = scopeCall
 	strategyDone, scopeDone := make(chan error, 1), make(chan error, 1)

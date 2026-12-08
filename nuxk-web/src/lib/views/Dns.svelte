@@ -85,7 +85,7 @@
     if (s.settings.enabled) {
       const ok = confirm(
         (e === 'smartdns'
-          ? 'Отвечать роутеру будет SmartDNS (бета): вопросы — через WARP, а если WARP не ответил — напрямую.'
+          ? 'Отвечать роутеру будет SmartDNS (бета) с выбранным маршрутом DNS.'
           : 'Отвечать роутеру снова будет встроенный DNS nuxk.') +
           '\n\nАдрес в DNS-прокси Keenetic тот же — настройки роутера не меняются. На секунду-две DNS роутера ' +
           'обойдётся без nuxk. Если новый не ответит — вернётся прежний.',
@@ -119,7 +119,7 @@
         s.listen +
         ').\n\n' +
         'Устройства спрашивают роутер, как и раньше; маршрутизация по доменам не меняется. ' +
-        'nuxk сам конфигурацию роутера не сохраняет, но Keenetic сохраняет её целиком при любом изменении настроек — тогда сервер переживёт перезагрузку. После старта nuxk проверяет себя и, если не отвечает, сразу отдаёт DNS обратно Keenetic; при удалении nuxk — уберёт сервер.\n\n' +
+        'nuxk сам конфигурацию роутера не сохраняет, но Keenetic сохраняет её целиком при любом изменении настроек — тогда сервер переживёт перезагрузку. В режиме «Только WARP» при сбое туннеля новые DNS-запросы могут остаться без ответа до его восстановления.\n\n' +
         'Сначала nuxk проверит, что серверы DoH отвечают, а после включения — что роутер по-прежнему отвечает на DNS. Если нет — сразу вернёт всё как было.',
     );
     if (ok) void change('toggle', { enabled: true });
@@ -127,14 +127,15 @@
 
   // SmartDNS goes through WARP or straight: VLESS is too far away for DNS
   const VIA_SMART: { id: DNSSettings['via']; label: string; hint: string }[] = [
-    { id: 'warp', label: 'Через WARP', hint: 'серверы Cloudflare рядом, подменить нельзя; WARP не ответил — напрямую' },
+    { id: 'auto', label: 'Автоматически', hint: 'через WARP, при сбое — напрямую' },
+    { id: 'warp', label: 'Только WARP', hint: 'при сбое — без прямого резерва' },
     { id: 'direct', label: 'Напрямую', hint: 'без туннеля; DoH всё равно зашифрован, но его могут заблокировать' },
   ];
-  const viaSmart = $derived(s?.settings.via === 'direct' ? 'direct' : 'warp');
+  const viaSmart = $derived(s?.settings.via === 'direct' || s?.settings.via === 'warp' ? s.settings.via : 'auto');
   const VIA: { id: DNSSettings['via']; label: string; hint: string }[] = [
     { id: 'auto', label: 'Автоматически', hint: 'VLESS, если он работает, потом WARP, потом напрямую' },
     { id: 'vless', label: 'Через VLESS', hint: 'пока VLESS недоступен — напрямую' },
-    { id: 'warp', label: 'Через WARP', hint: 'пока WARP недоступен — напрямую' },
+    { id: 'warp', label: 'Только WARP', hint: 'при сбое — без прямого резерва' },
     { id: 'direct', label: 'Напрямую', hint: 'без туннеля; DoH всё равно зашифрован, но его могут заблокировать' },
   ];
   const PATH: Record<string, string> = { vless: 'VLESS', warp: 'WARP', direct: 'Напрямую' };
@@ -255,7 +256,7 @@
         <span class="node">DNS-прокси Keenetic<small>маршруты по доменам</small></span><span class="arr">→</span>
         <span class="node me">{smart ? 'SmartDNS' : 'nuxk'}<small class="mono">{s.listen}</small></span><span class="arr">→</span>
         <span class="node">
-          {#if smart}{sd?.iface ? 'WARP' : 'напрямую'}{:else}{VIA.find((v) => v.id === s?.settings.via)?.label ?? ''}{/if}
+          {#if smart}{sd?.iface ? 'WARP' : viaSmart === 'warp' ? 'WARP недоступен' : 'напрямую'}{:else}{VIA.find((v) => v.id === s?.settings.via)?.label ?? ''}{/if}
           <small>DoH{smart && sd?.fallback ? ', запасной путь напрямую' : ''}</small>
         </span>
       </div>
@@ -426,7 +427,7 @@
             <small>
               {#if !sd}не предлагается: нужен роутер Keenetic с агентом 0.5.0 или новее
               {:else if !sd.installed}не установлен — на роутере по SSH: <code>nuxk dns</code>
-              {:else}через WARP, при сбое — напрямую; кэш, предзагрузка частых имён{sd.version ? ` · ${sd.version}` : ''}{/if}
+              {:else}кэш и предзагрузка частых имён{sd.version ? ` · ${sd.version}` : ''}{/if}
             </small>
           </span>
         </label>

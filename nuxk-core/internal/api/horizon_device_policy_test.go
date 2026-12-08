@@ -216,3 +216,44 @@ func TestSelectedHorizonMigratesAndLeavesNewClientsDirect(t *testing.T) {
 		t.Fatalf("Horizon write selected %v", native)
 	}
 }
+
+func TestHorizonDevicePolicyLeavesDeniedClientsOutsideSelection(t *testing.T) {
+	const permitted = "02:00:00:00:00:01"
+	const denied = "02:00:00:00:00:02"
+	rc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"host":[
+			{"mac":"` + permitted + `","registered":true,"access":"permit"},
+			{"mac":"` + denied + `","registered":true,"access":"deny"}
+		]}`))
+	}))
+	t.Cleanup(rc.Close)
+	st, err := state.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewDeviceScopes(st, keenetic.New(rc.URL).Clients, nil)
+	var applied []string
+	s.ConfigureSelectedHorizon(func(_ context.Context, selected []string) error {
+		applied = slices.Clone(selected)
+		return nil
+	}, nil, nil)
+	h := NewRouter(Deps{Token: "test-token", Devices: s})
+	request := func(method, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, "/api/v1/devices/policy", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer test-token")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	initial := request("GET", "")
+	saved := request("PUT", `{"excluded":[]}`)
+	for _, response := range []*httptest.ResponseRecorder{initial, saved} {
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"excluded":["`+denied+`"]`) {
+			t.Errorf("denied device should stay outside Horizon: %d %s", response.Code, response.Body)
+		}
+	}
+	if !slices.Equal(applied, []string{permitted}) {
+		t.Fatalf("Horizon applied selection %v, want only the permitted device", applied)
+	}
+}

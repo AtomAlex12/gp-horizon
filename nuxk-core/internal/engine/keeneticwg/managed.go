@@ -63,10 +63,14 @@ func newManaged(ctx context.Context, savedID string, inventory func(context.Cont
 		}
 		owned = id
 	}
-	if savedID != "" && owned != savedID {
-		return nil, errNativeOccupied
-	}
 	id := owned
+	if savedID != "" && owned != savedID {
+		if owned != "" || !validID.MatchString(savedID) || occupied[strings.ToLower(savedID)] {
+			return nil, errNativeOccupied
+		}
+		// Reserve the same free slot after an external deletion.
+		id = savedID
+	}
 	if id == "" {
 		for index := range 16 {
 			candidate := "Wireguard" + strconv.Itoa(index)
@@ -136,8 +140,18 @@ func managedWireguard(entry nativeInterface) bool {
 
 func (a *Adapter) Provisionable() bool { return a.inventory != nil }
 
+func (a *Adapter) nativeInventory(ctx context.Context) (map[string]nativeInterface, error) {
+	if a.inventory != nil {
+		return a.inventory(ctx)
+	}
+	if a.manualInventory != nil {
+		return a.manualInventory(ctx)
+	}
+	return nil, errNativeSnapshot
+}
+
 func (a *Adapter) readNativeSlot(ctx context.Context) (nativeInterface, bool, error) {
-	entries, err := a.inventory(ctx)
+	entries, err := a.nativeInventory(ctx)
 	if err != nil || len(entries) == 0 {
 		return nativeInterface{}, false, errNativeSnapshot
 	}
@@ -240,8 +254,11 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 			return errNativeSnapshot
 		}
 		// Firmware may change the priority during import.
-		if err := a.applyImportedProfile(ctx, config, target, priority); err != nil {
+		if err := a.applyImportedProfile(ctx, config, target, priority, true); err != nil {
 			return err
+		}
+		if present, err := a.managedPresent(ctx); err != nil || !present {
+			return errNativeSnapshot
 		}
 		if err := a.checkManagedWANPriority(ctx); err != nil {
 			return err
@@ -294,7 +311,7 @@ func (a *Adapter) stageManagedCreation(ctx context.Context, id string, config []
 }
 
 func (a *Adapter) checkManagedWANPriority(ctx context.Context) error {
-	entries, err := a.inventory(ctx)
+	entries, err := a.nativeInventory(ctx)
 	if err != nil {
 		return errNativeWAN
 	}

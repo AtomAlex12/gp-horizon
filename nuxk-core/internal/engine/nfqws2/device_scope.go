@@ -26,26 +26,30 @@ type DeviceScope struct {
 	mutations *sync.Mutex
 }
 
-type scopeCommand string
+type scopeCommand struct {
+	script           string
+	manualNativeWarp string
+}
 
 func (s scopeCommand) ActionWithInput(ctx context.Context, action, input string) (string, error) {
-	cmd := exec.CommandContext(ctx, string(s), action)
+	cmd := exec.CommandContext(ctx, s.script, action)
+	cmd.Env = append(cmd.Environ(), "NUXK_NATIVE_WARP_IFACE="+s.manualNativeWarp)
 	cmd.Stdin = strings.NewReader(input)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.WaitDelay = 3 * time.Second // close inherited pipes after the shim exits
 	if err := cmd.Run(); err != nil && !errors.Is(err, exec.ErrWaitDelay) {
 		message := strings.TrimSpace(out.String())
-		return "", &engine.ScriptError{Script: string(s), Args: []string{action}, Err: err, Output: message}
+		return "", &engine.ScriptError{Script: s.script, Args: []string{action}, Err: err, Output: message}
 	}
 	return out.String(), nil
 }
 
-func (a *Adapter) DeviceScope(script string) *DeviceScope {
+func (a *Adapter) DeviceScope(script, manualNativeWarp string) *DeviceScope {
 	if script == "" {
 		return nil
 	}
-	return &DeviceScope{runner: scopeCommand(script), mutations: &a.mutations}
+	return &DeviceScope{runner: scopeCommand{script: script, manualNativeWarp: manualNativeWarp}, mutations: &a.mutations}
 }
 
 func (s *DeviceScope) Apply(ctx context.Context, mode string, ids []string) error {

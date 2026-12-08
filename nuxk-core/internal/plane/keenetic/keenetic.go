@@ -61,10 +61,11 @@ type Backend struct {
 	// Addrs lists this box's addresses (net.InterfaceAddrs; tests replace it)
 	Addrs func() ([]net.Addr, error)
 
-	routeMu            sync.Mutex
-	horizonRoutePolicy bool
-	routePermitStore   horizonRoutePermitStore
-	routePermits       map[string]bool
+	routeMu                    sync.Mutex
+	horizonRoutePolicy         bool
+	routePermitStore           horizonRoutePermitStore
+	routePermits               map[string]bool
+	routePermitManualWireguard string
 
 	dnsBindingMu        sync.Mutex
 	dnsBindingRequired  bool
