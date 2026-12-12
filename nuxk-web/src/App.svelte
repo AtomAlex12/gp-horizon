@@ -4,13 +4,14 @@
   import Icon from './lib/Icon.svelte';
   import Dashboard from './lib/views/Dashboard.svelte';
   import Connections from './lib/views/Connections.svelte';
-  import Devices from './lib/views/Devices.svelte';
+  import DeviceSections from './lib/views/DeviceSections.svelte';
   import EngineView from './lib/views/EngineView.svelte';
   import WarpView from './lib/views/WarpView.svelte';
   import Lists from './lib/views/Lists.svelte';
   import Decisions from './lib/views/Decisions.svelte';
   import Logs from './lib/views/Logs.svelte';
   import System from './lib/views/System.svelte';
+  import ComponentsCard from './lib/ComponentsCard.svelte';
   import Dns from './lib/views/Dns.svelte';
   import Login from './lib/views/Login.svelte';
   import Setup from './lib/views/Setup.svelte';
@@ -47,10 +48,8 @@
     plugins: { label: 'Плагины', icon: 'plugins' },
     system: { label: 'Система', icon: 'system' },
   };
-  // The plugin host and GP's strategy search live in nuxk-controller on the
-  // Pi. The router build (lite) leaves them out — tabs and code: a mips
-  // router has nothing to run them with.
-  const PI_ONLY = ['runs', 'results', 'strategies', 'gpdata', 'gpservice', 'plugins'];
+  // GP's strategy search and data pages need the controller on a Pi.
+  const PI_ONLY = ['runs', 'results', 'strategies', 'gpdata', 'gpservice'];
   const shown = (k: string) => !(__LITE__ && PI_ONLY.includes(k));
   const NAV = [
     { title: 'Статус', items: ['dashboard', 'conns', 'devices'] },
@@ -62,18 +61,21 @@
   // #lists etc. — a reload keeps the page
   const fromHash = () => {
     const h = location.hash.slice(1);
+    if (h === 'settings') return 'system/settings';
+    if (h === 'devices/vpn' || h === 'system/settings') return h;
     return TABS[h] && shown(h) ? h : 'dashboard';
   };
-  let tab = $state(fromHash());
+  let route = $state(fromHash());
+  const tab = $derived(route === 'devices/vpn' ? 'devices' : route === 'system/settings' ? 'system' : route);
   let menuOpen = $state(false);
   function go(t: string) {
-    tab = t;
+    route = t;
     menuOpen = false;
     if (location.hash.slice(1) !== t) history.replaceState(null, '', `#${t}`);
     window.scrollTo(0, 0);
   }
   $effect(() => {
-    const on = () => (tab = fromHash());
+    const on = () => (route = fromHash());
     window.addEventListener('hashchange', on);
     return () => window.removeEventListener('hashchange', on);
   });
@@ -221,15 +223,17 @@
         {:else if tab === 'conns'}
           <Connections />
         {:else if tab === 'devices'}
-          <Devices />
+          <DeviceSections section={route === 'devices/vpn' ? 'vpn' : 'lan'}
+            select={(section) => go(section === 'vpn' ? 'devices/vpn' : 'devices')} />
         {:else if tab === 'lists'}
           <Lists />
         {:else if tab === 'decisions'}
           <Decisions />
         {:else if tab === 'logs'}
           <Logs {go} />
-        {:else if !__LITE__ && tab === 'plugins'}
-          <Plugins />
+        {:else if tab === 'plugins'}
+          <ComponentsCard {go} />
+          {#if !__LITE__ && node.via === 'controller'}<Plugins />{/if}
         {:else if !__LITE__ && tab === 'runs'}
           <GpGate {go} active={tab}>{#snippet api2()}<Gp2Search />{/snippet}<Runs {go} /></GpGate>
         {:else if !__LITE__ && tab === 'results'}
@@ -241,7 +245,7 @@
         {:else if !__LITE__ && tab === 'gpservice'}
           <GpGate {go} active={tab}>{#snippet api2()}<Gp2Data section='service' {go} />{/snippet}<GpData /></GpGate>
         {:else if tab === 'system'}
-          <System {go} />
+          <System {go} section={route === 'system/settings' ? 'settings' : 'overview'} />
         {:else if tab === 'dns'}
           <Dns />
         {:else if tab === 'usque'}

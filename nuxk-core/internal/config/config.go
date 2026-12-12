@@ -29,8 +29,9 @@ type Config struct {
 	InfoEvery  time.Duration
 	ProbeEvery time.Duration
 
-	Engines EnginesConfig
-	Plane   PlaneConfig
+	Engines      EnginesConfig
+	Plane        PlaneConfig
+	HorizonScope HorizonScope // HORIZON_SCOPE: unset follows the saved device policy
 
 	// Updates from the panel: releases from UpdateRepo on GitHub, installed
 	// by the router's own `nuxk update` (UpdateCommand; "" = no updates from
@@ -123,6 +124,8 @@ func Load(path string) (Config, error) {
 		k = strings.TrimSpace(k)
 		v = strings.Trim(strings.TrimSpace(v), `"'`)
 		switch k {
+		case "HORIZON_SCOPE":
+			cfg.HorizonScope = HorizonScope(v)
 		case "LISTEN":
 			cfg.Listen = v
 		case "API_TOKEN":
@@ -195,14 +198,20 @@ func Load(path string) (Config, error) {
 			cfg.SmartDNSDir = v
 		}
 	}
-	return cfg, sc.Err()
+	if err := sc.Err(); err != nil {
+		return cfg, err
+	}
+	if cfg.HorizonScope != "" && !cfg.HorizonScope.Valid() {
+		return cfg, ErrHorizonScope
+	}
+	return cfg, nil
 }
 
 // seconds parses a positive integer number of seconds; anything else is 0
 // (= use the default).
 func seconds(v string) time.Duration {
-	n, err := strconv.Atoi(v)
-	if err != nil || n <= 0 {
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 || n > MaxIntervalSeconds {
 		return 0
 	}
 	return time.Duration(n) * time.Second

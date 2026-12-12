@@ -59,8 +59,17 @@ type VlessActive struct {
 }
 
 type VlessBook struct {
-	Sources []VlessSource `json:"sources"`
-	Active  *VlessActive  `json:"active,omitempty"`
+	Sources        []VlessSource `json:"sources"`
+	Active         *VlessActive  `json:"active,omitempty"`
+	Applied        *vlessApplied `json:"applied,omitempty"`
+	LegacyPortLink string        `json:"legacy_port_link,omitempty"` // cached identity hint, never a confirmation
+}
+
+// vlessApplied is private to the controller store. A fetched subscription may
+// already contain settings that the router has yet to accept.
+type vlessApplied struct {
+	Link          string `json:"link"`
+	CanRotatePort bool   `json:"can_rotate_port,omitempty"`
 }
 
 // --- what the browser sees: no URLs, no links -----------------------------------------
@@ -122,6 +131,47 @@ func (s VlessSource) link(key string) string {
 		}
 	}
 	return ""
+}
+
+// matchingLink distinguishes no match from multiple distinct matches.
+func (s VlessSource) matchingLink(match func(string) bool) (link string, ambiguous bool) {
+	for _, candidate := range s.links() {
+		if !match(candidate) {
+			continue
+		}
+		if link != "" && link != candidate {
+			return "", true
+		}
+		link = candidate
+	}
+	return link, false
+}
+
+func (s VlessSource) uniqueLink(key string) (link string, ambiguous bool) {
+	return s.matchingLink(func(link string) bool {
+		server, ok := parseVless(link)
+		return ok && server.Key == key
+	})
+}
+
+func (s VlessSource) matchPortIdentity(link string) string {
+	if link == "" {
+		return ""
+	}
+	u, err := url.Parse(link)
+	if err != nil || u.User == nil {
+		return ""
+	}
+	match, _ := s.matchingLink(func(candidate string) bool {
+		c, err := url.Parse(candidate)
+		return err == nil && c.User != nil && c.User.Username() == u.User.Username() &&
+			strings.EqualFold(c.Hostname(), u.Hostname()) && c.Fragment == u.Fragment
+	})
+	return match
+}
+
+func (s VlessSource) applied(link string) *vlessApplied {
+	return &vlessApplied{Link: link, CanRotatePort: link != "" && s.matchPortIdentity(link) == link}
 }
 
 // parseVless reads a link far enough to show it and to name it; the agent
@@ -411,6 +461,8 @@ func (v *Vless) remove(w http.ResponseWriter, r *http.Request) {
 				b.Sources = append(b.Sources[:i], b.Sources[i+1:]...)
 				if b.Active != nil && b.Active.Source == id {
 					b.Active = nil // the router keeps running it; nothing here names it any more
+					b.Applied = nil
+					b.LegacyPortLink = ""
 				}
 				return nil
 			}
@@ -424,62 +476,90 @@ func (v *Vless) remove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, v.st.Vless().view())
 }
 
+const (
+	vlessServerMissing = "сервера, который сейчас на роутере, больше нет в подписке — роутер работает на прежнем; выберите другой"
+	vlessApplyRejected = "подписка обновилась, но роутер не принял новые настройки сервера"
+)
+
 // refresh re-reads one subscription. When it holds the server the router
 // runs and that server's settings changed (new keys, another port), the
 // router gets the new link; when the server is gone, the router keeps what
 // it has and the source says so.
 func (v *Vless) refresh(ctx context.Context, id string) error {
 	b := v.st.Vless()
-	var src *VlessSource
+	idx := -1
 	for i := range b.Sources {
 		if b.Sources[i].ID == id {
-			src = &b.Sources[i]
+			idx = i
+			break
 		}
 	}
-	if src == nil {
+	if idx == -1 {
 		return errNoSource
 	}
+	src := b.Sources[idx]
 	if src.Kind != "subscription" {
 		return nil
 	}
 	res, err := fetchSub(ctx, v.http, src.URL)
 	if err != nil {
 		_ = v.st.UpdateVless(func(b *VlessBook) error {
-			for i := range b.Sources {
-				if b.Sources[i].ID == id {
-					b.Sources[i].Error = strings.TrimPrefix(err.Error(), errBadSource.Error()+": ")
-					b.Sources[i].TriedAt = time.Now().Unix()
-				}
-			}
+			b.Sources[idx].Error = strings.TrimPrefix(err.Error(), errBadSource.Error()+": ")
+			b.Sources[idx].TriedAt = time.Now().Unix()
 			return nil
 		})
 		return err
 	}
-	old := *src
+	applied := b.Applied
+	legacyPortLink := b.LegacyPortLink
+	isActive := b.Active != nil && b.Active.Source == id
+	if isActive && applied == nil && legacyPortLink == "" {
+		// Old controllers could have cached a refused link. Use a unique
+		// cached entry only as a port identity hint, never as confirmation.
+		link, _ := src.uniqueLink(b.Active.Key)
+		if link != "" && src.matchPortIdentity(link) == link {
+			legacyPortLink = link
+		}
+	}
 	src.apply(res)
 	repush := ""
-	if b.Active != nil && b.Active.Source == id {
-		now, was := src.link(b.Active.Key), old.link(b.Active.Key)
+	if isActive {
+		now, ambiguous := src.uniqueLink(b.Active.Key)
+		if now == "" && !ambiguous {
+			portLink := legacyPortLink
+			if applied != nil && applied.CanRotatePort {
+				portLink = applied.Link
+			}
+			now = src.matchPortIdentity(portLink)
+		}
 		switch {
 		case now == "":
-			src.Error = "сервера, который сейчас на роутере, больше нет в подписке — роутер работает на прежнем; выберите другой"
-		case now != was:
+			src.Error = vlessServerMissing
+		case applied == nil || now != applied.Link:
 			repush = now
+		default:
+			applied = src.applied(now)
 		}
 	}
 	if err := v.st.UpdateVless(func(bk *VlessBook) error {
-		for i := range bk.Sources {
-			if bk.Sources[i].ID == id {
-				bk.Sources[i] = *src
-			}
-		}
+		bk.Sources[idx] = src
+		bk.Applied = applied
+		bk.LegacyPortLink = legacyPortLink
 		return nil
 	}); err != nil {
 		return err
 	}
 	if repush != "" {
 		if err := v.send(ctx, repush); err != nil {
-			return fmt.Errorf("подписка обновилась, но роутер не принял новые настройки сервера: %w", err)
+			_ = v.st.UpdateVless(func(b *VlessBook) error {
+				b.Sources[idx].Error = vlessApplyRejected
+				return nil
+			})
+			return fmt.Errorf("%s: %w", vlessApplyRejected, err)
+		}
+		server, _ := parseVless(repush)
+		if err := v.confirm(src, server.Key, repush); err != nil {
+			return err
 		}
 		slog.Info("vless: the active server changed in its subscription; the router got it", "source", id)
 	}
@@ -495,8 +575,10 @@ func (v *Vless) use(w http.ResponseWriter, r *http.Request) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	link := ""
+	var source VlessSource
 	for _, s := range v.st.Vless().Sources {
 		if s.ID == in.Source {
+			source = s
 			link = s.link(in.Server)
 		}
 	}
@@ -508,11 +590,28 @@ func (v *Vless) use(w http.ResponseWriter, r *http.Request) {
 		v.fail(w, err)
 		return
 	}
-	_ = v.st.UpdateVless(func(b *VlessBook) error {
-		b.Active = &VlessActive{Source: in.Source, Key: in.Server, At: time.Now().Unix()}
+	if err := v.confirm(source, in.Server, link); err != nil {
+		v.fail(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, v.st.Vless().view())
+}
+
+func (v *Vless) confirm(src VlessSource, key, link string) error {
+	return v.st.UpdateVless(func(b *VlessBook) error {
+		for i := range b.Sources {
+			s := &b.Sources[i]
+			if s.ID == src.ID || b.Active != nil && s.ID == b.Active.Source {
+				if s.Error == vlessServerMissing || s.Error == vlessApplyRejected {
+					s.Error = ""
+				}
+			}
+		}
+		b.Active = &VlessActive{Source: src.ID, Key: key, At: time.Now().Unix()}
+		b.Applied = src.applied(link)
+		b.LegacyPortLink = ""
 		return nil
 	})
-	writeJSON(w, http.StatusOK, v.st.Vless().view())
 }
 
 // send hands one link to the router's xray, through the agent.

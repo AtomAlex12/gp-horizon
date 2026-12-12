@@ -206,6 +206,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/vpn/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["vpnPolicy"];
+        put: operations["setVPNPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nfqws2/files": {
         parameters: {
             query?: never;
@@ -342,6 +358,24 @@ export interface paths {
          */
         get: operations["status"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Effective agent settings exposed in the panel */
+        get: operations["systemSettings"];
+        /** Save and apply polling intervals or change the Horizon routing scope */
+        put: operations["setSystemSettings"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1024,6 +1058,37 @@ export interface components {
             name: string;
             ipv4?: string;
         };
+        /** @enum {string} */
+        VPNPolicyMode: "horizon" | "direct" | "other";
+        /** @enum {string} */
+        VPNDNSMode: "route" | "client";
+        VPNServerPolicy: {
+            id: string;
+            name: string;
+            interface: string;
+            mode: components["schemas"]["VPNPolicyMode"];
+            writable: boolean;
+            reason?: string;
+            dns_mode?: components["schemas"]["VPNDNSMode"];
+            dns_writable?: boolean;
+            /** @enum {string} */
+            dns_resolver?: "horizon" | "system" | "client";
+            dns_error?: string;
+        };
+        VPNPolicyView: {
+            /** @description Per-VPN route assignment is suspended. */
+            global?: boolean;
+            servers: components["schemas"]["VPNServerPolicy"][];
+        };
+        VPNPolicyUpdate: {
+            id: string;
+            interface: string;
+            /** @enum {string} */
+            mode: "horizon" | "direct";
+            base_mode: components["schemas"]["VPNPolicyMode"];
+            dns_mode?: components["schemas"]["VPNDNSMode"];
+            base_dns_mode?: components["schemas"]["VPNDNSMode"];
+        };
         HorizonDevicePolicySelection: {
             excluded: string[];
         };
@@ -1032,6 +1097,8 @@ export interface components {
             base_excluded?: string[];
         };
         HorizonDevicePolicy: components["schemas"]["HorizonDevicePolicySelection"] & {
+            /** @description Per-device route assignment is suspended. */
+            global?: boolean;
             /** @description Exclusions are a migration proposal derived from the NFQWS2-only policy. */
             legacy?: boolean;
             /** @description A policy change or restore could not be confirmed. */
@@ -1622,6 +1689,39 @@ export interface components {
             last_error?: string;
             checked_at?: number;
             applied_at?: number;
+        };
+        PollingIntervals: {
+            /** @description Interval in seconds between engine status reads */
+            info_every_sec: number;
+            /** @description Interval in seconds between active probes */
+            probe_every_sec: number;
+        };
+        PollingUpdate: {
+            info_every_sec: number;
+            probe_every_sec: number;
+            plane_every_sec?: number;
+        };
+        /** @enum {string} */
+        HorizonScope: "global" | "policy";
+        HorizonScopeUpdate: {
+            horizon_scope: components["schemas"]["HorizonScope"];
+        };
+        SystemSettings: {
+            polling: components["schemas"]["PollingIntervals"];
+            defaults: components["schemas"]["PollingIntervals"];
+            /** @description Whether Horizon blocks IPv6 for domains in the tunnel lists */
+            ipv6_deny: boolean;
+            horizon_scope?: components["schemas"]["HorizonScope"];
+            /** @description Routing scope was explicitly configured */
+            horizon_scope_configured?: boolean;
+            /** @description A routing transition or restore could not be confirmed */
+            routing_warning?: string;
+            /** @description The mode could not be confirmed on the router */
+            routing_unconfirmed?: boolean;
+            /** @description Current interval between domain route reconciliations */
+            plane_every_sec?: number;
+            /** @description Default route reconciliation interval */
+            plane_every_default_sec?: number;
         };
         UpdateSettings: {
             /** @description look for a new release once a day */
@@ -2354,6 +2454,78 @@ export interface operations {
             };
         };
     };
+    vpnPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Configured incoming VPN servers and their native Keenetic policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VPNPolicyView"];
+                };
+            };
+            /** @description VPN policy inventory is unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    setVPNPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VPNPolicyUpdate"];
+            };
+        };
+        responses: {
+            /** @description Applied and saved native VPN policy */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VPNPolicyView"];
+                };
+            };
+            /** @description Invalid server selection or policy */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The target changed or is not writable */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Native VPN policy is unavailable or could not be saved */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     nfqwsFiles: {
         parameters: {
             query: {
@@ -2551,6 +2723,57 @@ export interface operations {
                 };
             };
             401: components["responses"]["Error"];
+        };
+    };
+    systemSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Polling intervals, defaults and routing settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemSettings"];
+                };
+            };
+            401: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+        };
+    };
+    setSystemSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PollingUpdate"] | components["schemas"]["HorizonScopeUpdate"];
+            };
+        };
+        responses: {
+            /** @description Saved settings */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemSettings"];
+                };
+            };
+            400: components["responses"]["Error"];
+            401: components["responses"]["Error"];
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            500: components["responses"]["Error"];
         };
     };
     metrics: {

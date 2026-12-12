@@ -92,16 +92,18 @@ type Store interface {
 }
 
 type Options struct {
-	Listen    string                       // the forwarder: the LAN address, port 53053
-	RouterDNS string                       // what devices ask: the DNS proxy, 127.0.0.1:53
-	PlainDNS  string                       // asked plainly by the check (PlainDNS)
-	Paths     func() []Path                // tunnels up right now, in order of preference
-	Domains   func() []string              // the person's lists, for the spoofing check
-	Hook      Hook                         // nil: not a Keenetic, nothing to attach to
-	Resolvers []Resolver                   // Catalog (tests replace it)
-	Transport func(Path) http.RoundTripper // tests: DoH without the internet
-	Clock     func() time.Time             // tests: time of their own
-	SmartDNS  *SmartDNSOptions             // nil: SmartDNS isn't offered
+	Listen               string                       // the forwarder: the LAN address, port 53053
+	RouterDNS            string                       // what devices ask: the DNS proxy, 127.0.0.1:53
+	PlainDNS             string                       // asked plainly by the check (PlainDNS)
+	Paths                func() []Path                // tunnels up right now, in order of preference
+	Domains              func() []string              // the person's lists, for the spoofing check
+	Hook                 Hook                         // nil: not a Keenetic, nothing to attach to
+	KeepProtectedClients func() bool                  // keep assigned clients on protected DNS during failures
+	RepairClientFirewall func(context.Context) error  // recheck port 53 capture even while DNS is healthy
+	Resolvers            []Resolver                   // Catalog (tests replace it)
+	Transport            func(Path) http.RoundTripper // tests: DoH without the internet
+	Clock                func() time.Time             // tests: time of their own
+	SmartDNS             *SmartDNSOptions             // nil: SmartDNS isn't offered
 }
 
 // PathStat: how one way out has been doing.
@@ -281,10 +283,17 @@ func (s *Service) engine() string {
 }
 
 func (s *Service) startSmart(ctx context.Context) error {
-	if !s.sd.installed() {
+	if s.sd == nil {
 		return ErrNoSmartDNS
 	}
-	if err := s.sd.apply(ctx, s.smartConf(), s.Settings().Via == ViaWarp); err != nil {
+	return s.applySmart(ctx, s.smartConf(), s.Settings().Via == ViaWarp)
+}
+
+func (s *Service) applySmart(ctx context.Context, conf string, strict bool) error {
+	if !strict && !s.sd.installed() {
+		return ErrNoSmartDNS
+	}
+	if err := s.sd.apply(ctx, conf, strict); err != nil {
 		s.sd.note(false, err.Error())
 		return fmt.Errorf("SmartDNS не запустился: %w", err)
 	}
@@ -580,6 +589,9 @@ func (s *Service) FlushCache(ctx context.Context) (Status, error) {
 	defer s.operations.Unlock()
 	s.cache.flush()
 	if s.engine() == EngineSmartDNS && s.Settings().Enabled {
+		if s.Settings().Via == ViaWarp && !s.sd.safeForStrictDNS() {
+			return s.Status(), errUnsafeSmartDNS
+		}
 		if err := s.sd.restart(ctx); err != nil {
 			return s.Status(), fmt.Errorf("SmartDNS не перезапустился: %w", err)
 		}
@@ -806,12 +818,15 @@ func doh(ctx context.Context, c *http.Client, r Resolver, q []byte) ([]byte, err
 
 // --- on, off, and keeping it honest ---------------------------------------------
 
-// Run keeps the forwarder as the settings say: listening and attached while
-// on; every 30 s it checks that some way out answers — none does three
-// times running: taken back from the DNS proxy until one does again. Every
-// 5 s names in use about to expire are refreshed.
+// Run keeps the forwarder listening and checks its upstreams every 30 s.
+// Strict SmartDNS also reacts to WARP observations between health checks.
+// Every 5 s names in use about to expire are refreshed.
 func (s *Service) Run(ctx context.Context) {
 	s.resume()
+	var warpUpdates <-chan struct{}
+	if s.sd != nil {
+		warpUpdates = s.sd.o.WarpUpdates
+	}
 	t := time.NewTimer(5 * time.Second)
 	defer t.Stop()
 	r := time.NewTicker(5 * time.Second)
@@ -830,11 +845,48 @@ func (s *Service) Run(ctx context.Context) {
 				s.refresh()
 			}
 			continue
+		case _, ok := <-warpUpdates:
+			if ok {
+				s.syncStrictSmart(ctx)
+			} else {
+				warpUpdates = nil
+			}
+			continue
 		case <-t.C:
 		}
 		s.tick(ctx)
 		t.Reset(30 * time.Second)
 	}
+}
+
+// Apply a strict WARP route as soon as its observation arrives. The regular
+// tick still checks health and repairs the router's protected DNS binding.
+func (s *Service) syncStrictSmart(ctx context.Context) {
+	s.operations.Lock()
+	defer s.operations.Unlock()
+	set := s.Settings()
+	if set.Enabled && set.Engine == EngineSmartDNS && set.Via == ViaWarp {
+		s.syncSmartConfig(ctx, true)
+	}
+}
+
+func (s *Service) syncSmartConfig(ctx context.Context, strict bool) {
+	conf := s.smartConf()
+	if !s.sd.outdated(conf) {
+		return
+	}
+	if err := s.applySmart(ctx, conf, strict); err != nil {
+		s.setErr(err.Error())
+		return
+	}
+	through := s.sd.configuredIface()
+	if through == "" {
+		through = "straight"
+		if strict {
+			through = "unavailable"
+		}
+	}
+	slog.Info("dns: SmartDNS configuration", "through", through)
 }
 
 // resume: the agent has just started with protection on. The router may be
@@ -855,6 +907,9 @@ func (s *Service) resume() {
 	}
 	if err := s.start(); err != nil {
 		s.setErr(err.Error())
+		if s.engine() == EngineSmartDNS && s.Settings().Via == ViaWarp && !s.sd.safeForStrictDNS() {
+			return
+		}
 	}
 	if s.o.Hook != nil && s.Settings().Via == ViaWarp {
 		if err := s.registerStrictResolver(context.Background()); err != nil {
@@ -908,22 +963,20 @@ func (s *Service) tick(ctx context.Context) {
 	if !s.Settings().Enabled {
 		return
 	}
+	if repair := s.o.RepairClientFirewall; repair != nil {
+		if err := repair(ctx); err != nil {
+			slog.Warn("dns: could not restore client port 53 protection", "err", err)
+		}
+	}
 	smart := s.engine() == EngineSmartDNS
 	if smart {
 		if !strict && s.sd.configuredIface() != "" && s.sd.o.WarpIface() == "" {
 			s.holdSmartWarp() // also hold after a failed engine probe or a disappearing interface
 		}
 		s.recoverSmartWarp(ctx)
-	}
-	// SmartDNS runs on its own: given its configuration again when that
-	// differs from what it runs with — WARP came up or went down — or when
-	// the agent has just started and doesn't know (the script leaves a
-	// SmartDNS running with the same configuration alone)
-	if smart && s.sd.outdated(s.smartConf()) {
-		if err := s.startSmart(ctx); err != nil {
-			s.setErr(err.Error())
-		} else {
-			slog.Info("dns: SmartDNS configuration", "through", smartWay(s.sd.o.WarpIface()))
+		s.syncSmartConfig(ctx, strict)
+		if strict && !s.sd.safeForStrictDNS() {
+			return // the application error is already recorded; do not query or register it
 		}
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
@@ -937,13 +990,19 @@ func (s *Service) tick(ctx context.Context) {
 			err = serr
 		}
 	}
-	if err == nil {
+	warpUnavailable := smart && strict && s.sd.configuredIface() == ""
+	if warpUnavailable {
+		// The fail-closed configuration cannot resolve uncached names.
+		// Wait for WARP updates without blocking on lookups or dropping the cache.
+		err = errors.New("нет доступного интерфейса туннеля")
+		s.sd.note(false, err.Error())
+	} else if err == nil {
 		err = s.healthy(cctx)
 	}
-	if err != nil && smart {
+	if err != nil && smart && !warpUnavailable {
 		err = s.fallbackSmart(ctx, err)
 	}
-	if err != nil && smart {
+	if err != nil && smart && !warpUnavailable {
 		s.mu.Lock()
 		again := s.fails > 0 // the second bad check in a row
 		s.mu.Unlock()
@@ -951,6 +1010,7 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	s.mu.Lock()
 	first := !s.answered // nothing has passed since the agent started
+	wasFailing := s.fails != 0
 	if err != nil {
 		s.fails++
 	} else {
@@ -972,6 +1032,10 @@ func (s *Service) tick(ctx context.Context) {
 		}
 		s.setErr("DNS через WARP недоступен: " + err.Error())
 	case err != nil && attached && (fails >= 3 || first):
+		if s.keepProtectedClients() {
+			s.setErr("Защищённый DNS не отвечает, профиль устройств сохранён: " + err.Error())
+			break
+		}
 		if derr := s.detach(ctx); derr != nil {
 			s.setErr("nuxk отвечает плохо, а отдать DNS роутеру не удалось — повторю через 30 с: " + derr.Error())
 			break
@@ -983,7 +1047,7 @@ func (s *Service) tick(ctx context.Context) {
 		slog.Warn("dns: handed back to the router's own DNS until nuxk answers well again", "err", err)
 	// first: attached anew, as the agent always did on start — the proxy is
 	// asked the test question again
-	case err == nil && (!attached || suspended || first) && s.o.Hook != nil:
+	case err == nil && (!attached || suspended || first || !strict && wasFailing && s.keepProtectedClients()) && s.o.Hook != nil:
 		if aerr := s.attach(ctx); aerr != nil {
 			s.setErr(aerr.Error())
 		} else {
@@ -1000,11 +1064,8 @@ func (s *Service) tick(ctx context.Context) {
 	}
 }
 
-func smartWay(iface string) string {
-	if iface == "" {
-		return "straight"
-	}
-	return iface
+func (s *Service) keepProtectedClients() bool {
+	return s.o.KeepProtectedClients != nil && s.o.KeepProtectedClients()
 }
 
 // healthy: the engine answers a name nobody has asked yet — so not out of a
@@ -1111,6 +1172,9 @@ func (s *Service) registerResolver(ctx context.Context) error {
 	if s.o.Hook == nil {
 		return ErrNoHook
 	}
+	if s.engine() == EngineSmartDNS && s.Settings().Via == ViaWarp && !s.sd.safeForStrictDNS() {
+		return errUnsafeSmartDNS
+	}
 	if err := s.o.Hook.Attach(ctx, s.o.Listen); err != nil {
 		return fmt.Errorf("роутер не принял DNS nuxk: %w", err)
 	}
@@ -1137,6 +1201,9 @@ func (s *Service) attach(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.routerLookup(ctx, "cloudflare.com"); err != nil && s.Settings().Via != ViaWarp {
+		if s.Settings().Enabled && s.keepProtectedClients() {
+			return fmt.Errorf("DNS роутера не ответил, профиль устройств сохранён: %w", err)
+		}
 		if derr := s.detach(ctx); derr != nil {
 			return fmt.Errorf("после подключения DNS роутера не ответил (%v), а отключить обратно не удалось (%v) — повторю при следующей проверке", err, derr)
 		}

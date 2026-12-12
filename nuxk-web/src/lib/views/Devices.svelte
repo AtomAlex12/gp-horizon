@@ -67,11 +67,18 @@
 
   async function refreshPolicy(signal: AbortSignal) {
     const previous = saved;
-    if (!previous || saving || drag || refreshing || message?.error) return;
+    if (!previous || saving || refreshing) return;
     refreshing = true;
     try {
       const data = await api.devicePolicy(signal);
-      if (signal.aborted || saved !== previous || saving || drag || message?.error) return;
+      if (signal.aborted || saved !== previous || saving) return;
+      if (!!data.global !== !!previous.global) {
+        cancelDrag();
+        show(data);
+        message = null;
+        return;
+      }
+      if (drag || message?.error) return;
       const changed = data.excluded.length !== previous.excluded.length
         || data.excluded.some((id) => !previous.excluded.includes(id));
       show(data);
@@ -203,7 +210,7 @@
   }
 
   async function save() {
-    if (!saved || saving) return;
+    if (!saved || saved.global || saving) return;
     cancelDrag();
     saving = true;
     message = null;
@@ -215,9 +222,9 @@
       }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      if (error instanceof HttpError && error.code === 'device_policy_changed') {
+      if (error instanceof HttpError && (error.code === 'device_policy_changed' || error.code === 'global_routing')) {
         await load();
-        if (!message) message = { error: false, text: detail };
+        if (!message && !saved?.global) message = { error: false, text: detail };
       } else {
         message = { error: true, text: `Не удалось сохранить. Повторите кнопкой «Сохранить». ${detail}` };
       }
@@ -227,6 +234,13 @@
   }
 </script>
 
+{#if saved?.global}
+  <section class="card">
+    <div class="card-head"><h2>Весь трафик</h2></div>
+    <p class="muted">Чтобы распределять устройства между Horizon и прямым выходом, включите «По политикам» в <a href="#system/settings">настройках маршрутизации</a>.</p>
+    {#if saved.warning}<p class="err-text result" role="alert">{saved.warning}</p>{/if}
+  </section>
+{:else}
 <section class="card">
   <div class="card-head policy-header">
     <h2>Политика устройств</h2>
@@ -327,6 +341,7 @@
     <p class="muted" role="status">Загружаем устройства…</p>
   {/if}
 </section>
+{/if}
 
 {#if drag?.kind === 'touch' && touchDevice}
   <div class="touch-preview" aria-hidden="true" style:left={`${drag.x}px`} style:top={`${drag.y}px`}>

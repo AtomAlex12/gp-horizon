@@ -26,6 +26,7 @@ type devicePolicyRuntime struct {
 	routePolicy      func(context.Context, bool) error
 	bindDNS          func(context.Context, bool) error
 	dnsClients       func(context.Context, []string) error
+	previousDNS      func(context.Context) ([]string, error)
 	verifyDNS        func(context.Context) error
 	selected         []string
 }
@@ -59,7 +60,17 @@ func (p *devicePolicyRuntime) apply(ctx context.Context, selected []string, chec
 	if err := checkNFQWS(ctx, "selected", selected); err != nil {
 		return err
 	}
-	retained := slices.DeleteFunc(slices.Clone(selected), func(id string) bool { return !slices.Contains(p.selected, id) })
+	previous := p.selected
+	if previous == nil && p.previousDNS != nil {
+		// After a restart, the router may still protect the existing
+		// selection. Read those assignments before changing any rules.
+		var err error
+		previous, err = p.previousDNS(ctx)
+		if err != nil {
+			return fmt.Errorf("чтение действующих назначений DNS Horizon: %w", err)
+		}
+	}
+	retained := slices.DeleteFunc(slices.Clone(selected), func(id string) bool { return !slices.Contains(previous, id) })
 	if err := p.macs.PrepareSelection(ctx, retained); err != nil {
 		return fmt.Errorf("маршрутизация WARP: %w", err)
 	}

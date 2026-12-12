@@ -36,11 +36,15 @@ const (
 	EngineSmartDNS = "smartdns" // SmartDNS, run by S53smartdns-nuxk
 )
 
+var errUnsafeSmartDNS = errors.New("безопасная конфигурация SmartDNS через WARP не подтверждена")
+
 // SmartDNSOptions: where SmartDNS lives on the router. nil = not wired.
 type SmartDNSOptions struct {
-	Script    string        // S53smartdns-nuxk; missing = not installed (`nuxk dns`)
-	Dir       string        // its log and audit log, in RAM: /tmp/smartdns-nuxk
-	WarpIface func() string // WARP's interface (opkgtun0); "" = no WARP
+	Script          string          // S53smartdns-nuxk; missing = not installed (`nuxk dns`)
+	Dir             string          // its log and audit log, in RAM: /tmp/smartdns-nuxk
+	WarpIface       func() string   // usable WARP interface, if any
+	StrictWarpIface func() string   // optionally use the selected tunnel before its first status
+	WarpUpdates     <-chan struct{} // a new observation can make a strict upstream available
 }
 
 // SmartDNSState: SmartDNS as the panel sees it (Status.SmartDNS).
@@ -54,11 +58,13 @@ type SmartDNSState struct {
 }
 
 type smartDNS struct {
-	o SmartDNSOptions
+	o         SmartDNSOptions
+	runScript func(context.Context, string, ...string) (string, error)
 
 	operations sync.Mutex // the init script has one configuration and one daemon
 	mu         sync.Mutex
 	applied    string // the configuration SmartDNS runs with
+	strictSafe bool   // confirmed WARP-only configuration or confirmed stopped
 	version    string
 	up         bool
 	lastErr    string
@@ -189,6 +195,9 @@ func urlHost(u string) string {
 
 // run: the init script, with what it printed on failure.
 func (d *smartDNS) run(ctx context.Context, stdin string, args ...string) (string, error) {
+	if d.runScript != nil {
+		return d.runScript(ctx, stdin, args...)
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -232,28 +241,33 @@ func (d *smartDNS) apply(ctx context.Context, conf string, strict bool) error {
 	d.operations.Lock()
 	defer d.operations.Unlock()
 	d.mu.Lock()
-	same := d.applied == conf
+	same := d.applied == conf && (!strict || d.strictSafe)
 	d.mu.Unlock()
-	if same {
-		_, err := d.run(ctx, "", "up") // already running: nothing happens
-		return err
-	}
 	args := []string{"set-config"}
-	if strict {
+	if same {
+		args = []string{"up"} // already running: nothing happens
+	} else if strict {
 		args = append(args, "warp-only")
 	}
-	if _, err := d.run(ctx, conf, args...); err != nil {
+	stdin := conf
+	if same {
+		stdin = ""
+	}
+	if _, err := d.run(ctx, stdin, args...); err != nil {
 		if strict {
-			d.mu.Lock()
-			d.applied = ""
-			d.mu.Unlock()
+			// A refused or interrupted set-config can leave a previous
+			// unbound resolver alive. Finish disarming it even if the
+			// request that selected WARP-only has gone away.
+			if stopErr := d.down(context.WithoutCancel(ctx)); stopErr != nil {
+				err = fmt.Errorf("%w; не удалось остановить прежний SmartDNS: %w", err, stopErr)
+			}
 		}
 		return err
 	}
 	d.mu.Lock()
-	d.applied = conf
+	d.applied, d.strictSafe = conf, strict
 	d.mu.Unlock()
-	if d.ver() == "" {
+	if !same && d.ver() == "" {
 		d.info(ctx)
 	}
 	return nil
@@ -272,11 +286,24 @@ func (d *smartDNS) outdated(conf string) bool {
 func (d *smartDNS) stop(ctx context.Context) error {
 	d.operations.Lock()
 	defer d.operations.Unlock()
+	return d.down(ctx)
+}
+
+func (d *smartDNS) down(ctx context.Context) error {
 	_, err := d.run(ctx, "", "down") // and not at the next boot either
 	d.mu.Lock()
-	d.up = false
+	d.up, d.applied, d.strictSafe = false, "", err == nil
 	d.mu.Unlock()
 	return err
+}
+
+func (d *smartDNS) safeForStrictDNS() bool {
+	if d == nil {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.strictSafe
 }
 
 func (d *smartDNS) restart(ctx context.Context) error {

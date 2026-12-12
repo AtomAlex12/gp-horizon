@@ -123,18 +123,34 @@ cat >"$ROOT/bin/ndmc" <<EOF
 [ -n "\${LD_LIBRARY_PATH:-}" ] && { echo "ndm: Cli::Main: failed to initialize." >&2; exit 1; }
 echo "\$2" >>"$ROOT/ndmc.log"
 case "\$2" in
-"show interface OpkgTun1") printf 'id: OpkgTun1\n  description: %s\n' "\$(cat "$ROOT/ndm.descr")" ;;
+"show interface OpkgTun1") printf 'id: OpkgTun1\n  description: %s\n  address: 172.16.2.1\n  connected: %s\n' "\$(cat "$ROOT/ndm.descr")" "\$(cat "$ROOT/ndm.connected")" ;;
 esac
 EOF
 chmod +x "$ROOT/bin/ndmc"
 export NDMC="$ROOT/bin/ndmc"
 echo nuxk-vless >"$ROOT/ndm.descr"
+echo yes >"$ROOT/ndm.connected"
+mkdir -p "$ROOT/opt/etc/ndm/netfilter.d" "$ROOT/opt/usr/bin"
+touch "$ROOT/opt/etc/ndm/netfilter.d/090-horizon-tunnel-ppe.sh"
+cat >"$ROOT/opt/usr/bin/nuxk-core" <<EOF
+#!/bin/sh
+[ "\$1" = -settle-tunnel-ppe ] || exit 1
+echo restore-ppe >>"$ROOT/ndmc.log"
+[ ! -f "$ROOT/fail-restore" ]
+EOF
+chmod +x "$ROOT/opt/usr/bin/nuxk-core"
 : >"$ROOT/ndmc.log"
 LD_LIBRARY_PATH="$ROOT/opt-lib" sh "$SHIM" restart # set, as in an Entware shell; nowhere real
-check "ndm: ours configured on start" "$(grep -v '^show' "$ROOT/ndmc.log" | tr '\n' ,)" "interface OpkgTun1 down,interface OpkgTun1 ip global auto,interface OpkgTun1 ip tcp adjust-mss pmtu,interface OpkgTun1 ip address 172.16.2.1 255.255.255.255,interface OpkgTun1 up,"
+check "ndm: configures VLESS and restores PPE before returning" "$(grep -v '^show' "$ROOT/ndmc.log" | tr '\n' ,)" "interface OpkgTun1 down,interface OpkgTun1 ip global auto,interface OpkgTun1 ip tcp adjust-mss 1360,interface OpkgTun1 ip address 172.16.2.1 255.255.255.255,interface OpkgTun1 up,restore-ppe,"
 : >"$ROOT/ndmc.log"
 sh "$SHIM" stop
 check "ndm: down on stop" "$(grep -v '^show' "$ROOT/ndmc.log")" "interface OpkgTun1 down"
+touch "$ROOT/fail-restore"
+rc=0
+sh "$SHIM" start 2>"$ROOT/start.err" || rc=$?
+check "ndm: a failed restore fails startup and stops Xray" "$rc/$(kv service.running)" "1/0"
+rm -f "$ROOT/fail-restore"
+sh "$SHIM" stop
 echo my-tunnel >"$ROOT/ndm.descr"
 : >"$ROOT/ndmc.log"
 check "ndm: someone else's says why" "$(sh "$SHIM" start 2>&1 | grep -c 'не создан nuxk')" "1"

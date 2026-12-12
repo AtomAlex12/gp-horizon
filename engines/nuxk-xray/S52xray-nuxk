@@ -25,6 +25,8 @@ LOG="$R/opt/var/log/xray.log"
 LOG_MAX=524288
 SYSNET="${SYSNET:-/sys/class/net}"
 NDMC="${NDMC:-/bin/ndmc}"
+PPE_HOOK="$R/opt/etc/ndm/netfilter.d/090-horizon-tunnel-ppe.sh"
+CORE_BIN="$R/opt/usr/bin/nuxk-core"
 TUN_IP="${XRAY_TUN_IP:-172.16.2.1}" # usque takes 172.16.1.x
 MARK="nuxk-vless"                   # description of the OpkgTun nuxk created
 
@@ -68,16 +70,47 @@ ndm_ours() {
 
 ndm() { ndmc_run -c "$1" >/dev/null 2>&1 || echo "ndmc «$1» не выполнилась" >&2; }
 
+ndm_ready() {
+    ndmc_run -c "show interface $1" 2>/dev/null | awk -v ip="$TUN_IP" -v owner="$MARK" '
+        $1 == "description:" && $2 == owner {owned = 1}
+        $1 == "connected:" && $2 == "yes" {connected = 1}
+        $1 == "address:" && $2 == ip {address = 1}
+        END {exit !(owned && connected && address)}
+    '
+}
+
+restore_ppe() {
+    [ -f "$PPE_HOOK" ] || return 0
+    "$CORE_BIN" -settle-tunnel-ppe "$(iface)"
+}
+
 ndm_up() {
     if ! ndm_ours; then
         [ -x "$NDMC" ] && echo "интерфейс $(ndm_iface) в Keenetic не создан nuxk (описание не $MARK) — адрес и маршрут не настраиваю; его создаёт инсталлятор, шаг xray" >&2
         return 0
     fi
-    i=$(ndm_iface)
-    ndm "interface $i ip global auto"
-    ndm "interface $i ip tcp adjust-mss pmtu"
-    ndm "interface $i ip address $TUN_IP 255.255.255.255"
-    ndm "interface $i up"
+    router_iface=$(ndm_iface)
+    ndm "interface $router_iface ip global auto"
+    # Keenetic can calculate PMTU here before adding ESP and UDP headers on
+    # the return path to an IPsec client. Leave headroom for those headers
+    # so the first TLS reply from Xray fits before PMTU has been learned.
+    ndm "interface $router_iface ip tcp adjust-mss 1360"
+    ndm "interface $router_iface ip address $TUN_IP 255.255.255.255"
+    ndm "interface $router_iface up"
+
+    # Keenetic can rebuild mangle while activating the interface. Replay the
+    # saved exception synchronously instead of waiting for Core's next poll.
+    attempt=1
+    while is_running; do
+        if ndm_ready "$router_iface"; then
+            restore_ppe && ndm_ready "$router_iface" && is_running
+            return $?
+        fi
+        [ "$attempt" -lt 5 ] || break
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    return 1
 }
 
 ndm_down() { ndm_ours && ndm "interface $(ndm_iface) down"; }
@@ -117,8 +150,11 @@ start() {
     while [ "$i" -lt 10 ]; do
         is_running || break
         if [ -e "$SYSNET/$(iface)" ]; then
-            ndm_up
-            return 0
+            if ndm_up; then
+                return 0
+            fi
+            stop
+            die "Keenetic не подтвердил готовность $(ndm_iface) и защиту FastNAT"
         fi
         sleep 1
         i=$((i + 1))

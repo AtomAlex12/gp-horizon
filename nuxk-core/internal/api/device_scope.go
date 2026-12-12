@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sync"
 
+	"nuxk.dev/horizon/core/internal/config"
 	"nuxk.dev/horizon/core/internal/plane/keenetic"
 	"nuxk.dev/horizon/core/internal/state"
 )
@@ -28,17 +29,20 @@ type deviceScopeView struct {
 
 // DeviceScopes is shared by the standalone router UI and controller proxy.
 type DeviceScopes struct {
-	mu              sync.Mutex
-	store           *state.Store
-	clients         func(context.Context) ([]keenetic.Client, error)
-	apply           func(context.Context, string, []string) error
-	horizon         func(context.Context, []string) error
-	nativeHorizon   func(context.Context) ([]string, error)
-	adoptHorizon    func(context.Context, []string) error
-	nativeWarning   string
-	nativeDirty     bool
-	horizonSelected bool
-	warning         string
+	mu               sync.Mutex
+	store            *state.Store
+	clients          func(context.Context) ([]keenetic.Client, error)
+	apply            func(context.Context, string, []string) error
+	horizon          func(context.Context, []string) error
+	nativeHorizon    func(context.Context) ([]string, error)
+	adoptHorizon     func(context.Context, []string) error
+	nativeWarning    string
+	nativeDirty      bool
+	horizonSelected  bool
+	warning          string
+	routingScope     config.HorizonScope
+	scopeUnknown     bool
+	withRoutingScope func(context.Context, bool, func() error) error
 }
 
 func NewDeviceScopes(store *state.Store, clients func(context.Context) ([]keenetic.Client, error), apply func(context.Context, string, []string) error) *DeviceScopes {
@@ -56,6 +60,7 @@ func (s *DeviceScopes) Restore(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	err := s.restore(ctx)
+	s.scopeUnknown = err != nil && s.withRoutingScope != nil
 	if err != nil {
 		s.warning = err.Error()
 	} else {
@@ -84,6 +89,19 @@ func (d Deps) handleDeviceScopes(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	global, err := s.globalRouting()
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "device_scope_unavailable", err.Error())
+		return
+	}
+	if global && r.Method != http.MethodGet {
+		writeErr(w, http.StatusConflict, "global_routing", "Разделение устройств выключено в настройках маршрутизации.")
+		return
+	}
+	if s.scopeUnknown && r.Method != http.MethodGet {
+		writeErr(w, http.StatusConflict, "scope_unconfirmed", "Сначала подтвердите режим маршрутизации в настройках Horizon.")
+		return
+	}
 	view, err := s.view(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "device_scope_unavailable", err.Error())
@@ -94,7 +112,9 @@ func (d Deps) handleDeviceScopes(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "device_scope_unavailable", err.Error())
 		return
 	}
-	if active.members() != nil {
+	if s.routingScope == config.ScopeGlobal {
+		view.deviceScopePolicy = deviceScopePolicy{Mode: "all", Selected: []string{}}
+	} else if active.members() != nil {
 		if r.Method != http.MethodGet {
 			writeErr(w, http.StatusConflict, "device_policy_active", "Устройства управляются общей политикой Horizon")
 			return

@@ -22,6 +22,7 @@ type routeScopeFirmware struct {
 	ignoreAdd      string
 	permits        map[string]bool
 	failSave       bool
+	description    string
 	nonGlobal      string
 	interfaces     map[string]map[string]string
 }
@@ -53,7 +54,7 @@ func (f *routeScopeFirmware) serve(w http.ResponseWriter, r *http.Request) {
 		for name, enabled := range f.permits {
 			permits = append(permits, map[string]any{"interface": name, "enabled": enabled, "no": !enabled})
 		}
-		reply(map[string]any{"PolicyNuxk": map[string]any{"permit": permits}})
+		reply(map[string]any{"PolicyNuxk": map[string]any{"permit": permits, "description": f.description}})
 	case "/rci/ip/policy/PolicyNuxk/dns-proxy/route":
 		if f.unsupported {
 			w.WriteHeader(http.StatusNotFound)
@@ -195,6 +196,41 @@ func TestHorizonRoutePolicyMovesOwnedRoutesAndKeepsForeignRoutes(t *testing.T) {
 	}
 	if fw.permits[warp.Interface] || fw.permits[vless.Interface] {
 		t.Fatalf("owned permits left after legacy restore: %v", fw.permits)
+	}
+}
+
+func TestGlobalScopeFindsScopedRoutesAfterRestart(t *testing.T) {
+	warp := plane.Route{Group: "nuxk-warp", Interface: "OpkgTun0", Auto: true}
+	vless := plane.Route{Group: "nuxk-vless", Interface: "OpkgTun1"}
+	ctx := context.Background()
+	fw := &routeScopeFirmware{policy: []plane.Route{warp, vless}, description: "Horizon"}
+	backend := routeScopeBackend(t, fw)
+	backend.AwaitHorizonRouteScope()
+	if _, err := backend.tunnelPPEInterfaces(ctx); err != errRouteScopePending {
+		t.Fatalf("FastNAT read an unconfirmed table: %v", err)
+	}
+	if err := backend.CheckHorizonPolicyRemoval(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.SetHorizonRoutePolicy(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	routes, policy, err := backend.observeRoutes(ctx)
+	if err != nil || policy != plane.KeeneticDefaultPolicy || !slices.Equal(routes, []plane.Route{warp, vless}) || len(fw.policy) != 0 {
+		t.Fatalf("global table: %+v / %q / %+v / %v", routes, policy, fw.policy, err)
+	}
+	ifaces, err := backend.tunnelPPEInterfaces(ctx)
+	if err != nil || !slices.Equal(ifaces, []string{"opkgtun0", "opkgtun1"}) {
+		t.Fatalf("active FastNAT exclusions lost after transition: %v / %v", ifaces, err)
+	}
+	fw.policy = []plane.Route{{Group: "foreign", Interface: "OpkgTun2"}}
+	if err := backend.CheckHorizonPolicyRemoval(ctx); err == nil {
+		t.Fatal("foreign scoped route would be deleted")
+	}
+	fw.policy = nil
+	fw.permits = map[string]bool{"Wireguard8": true}
+	if err := backend.CheckHorizonPolicyRemoval(ctx); err == nil {
+		t.Fatal("an unrelated native tunnel permit would be deleted")
 	}
 }
 

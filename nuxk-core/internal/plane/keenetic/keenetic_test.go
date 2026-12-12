@@ -19,12 +19,16 @@ import (
 // fakeRouter emulates the KeeneticOS RCI surface the plane uses, with the
 // answer shapes and status codes seen on the real router (25.09).
 type fakeRouter struct {
-	mu      sync.Mutex
-	release string
-	groups  map[string][]string
-	descr   map[string]string
-	routes  []plane.Route
-	posts   int
+	mu                  sync.Mutex
+	release             string
+	groups              map[string][]string
+	descr               map[string]string
+	routes              []plane.Route
+	posts               int
+	saves               int
+	failSave            bool
+	scoped              bool
+	overrideDescription map[string]string
 
 	chain   []string // NUXK_V6_DENY rules
 	chainOK bool
@@ -71,16 +75,46 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "show/interface":
 			enc.Encode(map[string]any{"Wireguard1": map[string]any{"type": "Wireguard"}, "GigabitEthernet1": map[string]any{}})
 		case "dns-proxy":
-			enc.Encode(map[string]any{"route": f.routes, "https": map[string]any{}})
+			routes := f.routes
+			if f.scoped {
+				routes = nil
+				for _, route := range f.routes {
+					if !plane.Owned(route.Group) {
+						routes = append(routes, route)
+					}
+				}
+			}
+			enc.Encode(map[string]any{"route": routes, "https": map[string]any{}})
+		case "ip/policy/PolicyNuxk/dns-proxy/route":
+			routes := []plane.Route{}
+			for _, route := range f.routes {
+				if plane.Owned(route.Group) {
+					routes = append(routes, route)
+				}
+			}
+			enc.Encode(routes)
 		default:
 			w.WriteHeader(404)
 		}
 		return
 	}
 	f.posts++
-	var body map[string]map[string]any
+	var body struct {
+		Parse       string         `json:"parse"`
+		ObjectGroup map[string]any `json:"object-group"`
+		DNSProxy    map[string]any `json:"dns-proxy"`
+	}
 	json.NewDecoder(r.Body).Decode(&body)
-	if og, ok := body["object-group"]; ok {
+	if body.Parse == "system configuration save" {
+		f.saves++
+		if f.failSave {
+			enc.Encode(errStatus("save refused"))
+		} else {
+			enc.Encode(msg("0", "saved"))
+		}
+		return
+	}
+	if og := body.ObjectGroup; og != nil {
 		fq := og["fqdn"].(map[string]any)
 		for name, v := range fq {
 			obj := v.(map[string]any)
@@ -100,6 +134,9 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if d, ok := obj["description"].(string); ok {
 				f.descr[name] = d
+				if override, ok := f.overrideDescription[name]; ok {
+					f.descr[name] = override
+				}
 			}
 			for _, e := range asList(obj["include"]) {
 				m := e.(map[string]any)
@@ -115,7 +152,7 @@ func (f *fakeRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if dp, ok := body["dns-proxy"]; ok {
+	if dp := body.DNSProxy; dp != nil {
 		rt := dp["route"].(map[string]any)
 		g, i := rt["group"].(string), rt["interface"].(string)
 		if no, _ := rt["no"].(bool); no {
@@ -322,6 +359,142 @@ func TestCreateHorizonGroupsUseReadableDescriptions(t *testing.T) {
 		if f.descr[group] != description {
 			t.Errorf("%s description = %q, want %q", group, f.descr[group], description)
 		}
+	}
+}
+
+func seedLegacyDNSGroups(t *testing.T, f *fakeRouter, m *plane.Manager, warpName, vlessName string) {
+	t.Helper()
+	m.Cfg.Ifaces[plane.ModeWarp] = "Wireguard1"
+	m.Cfg.Ifaces[plane.ModeVless] = "GigabitEthernet1"
+	desired := plane.Desired{Lists: []plane.List{
+		{Name: "WARP", Mode: plane.ModeWarp, Domains: []string{"warp.example"}},
+		{Name: "VLESS", Mode: plane.ModeVless, Domains: []string{"vless.example"}},
+	}}
+	for i, list := range desired.Lists {
+		group := plane.GroupPrefix + string(list.Mode)
+		f.groups[group] = list.Domains
+		f.routes = append(f.routes, plane.Route{
+			Group: group, Interface: m.Cfg.Ifaces[list.Mode], Index: "legacy-" + string(list.Mode), Auto: true,
+		})
+		f.descr[group] = []string{warpName, vlessName}[i]
+	}
+	if err := m.SetDesired(desired); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReconcileMigratesDNSGroupLabelsInPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name, warp, vless, wantVless string
+		wantPosts                    int
+		scoped                       bool
+	}{
+		{name: "both from beta 4 in Horizon policy", warp: "nuxk Horizon — managed, do not edit",
+			vless: "nuxk Horizon — managed, do not edit", wantVless: "Horizon VLESS", wantPosts: 3, scoped: true},
+		{name: "older WARP label and custom VLESS", warp: "Horizon WARP", vless: "Мой VLESS", wantVless: "Мой VLESS", wantPosts: 2},
+		{name: "missing WARP label", vless: "Horizon VLESS", wantVless: "Horizon VLESS", wantPosts: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, m := setup(t, true)
+			f.scoped = tc.scoped
+			m.B.(*Backend).horizonRoutePolicy = tc.scoped
+			seedLegacyDNSGroups(t, f, m, tc.warp, tc.vless)
+			f.descr["domain-list0"] = "nuxk Horizon — managed, do not edit"
+			beforeGroups := make(map[string][]string, len(f.groups))
+			for name, domains := range f.groups {
+				beforeGroups[name] = append([]string(nil), domains...)
+			}
+			beforeRoutes := append([]plane.Route(nil), f.routes...)
+
+			m.Reconcile(t.Context())
+			if f.descr["nuxk-warp"] != "Horizon WARP / USQUE" || f.descr["nuxk-vless"] != tc.wantVless {
+				t.Fatalf("descriptions after update: %v", f.descr)
+			}
+			if f.descr["domain-list0"] != "nuxk Horizon — managed, do not edit" ||
+				!reflect.DeepEqual(f.groups, beforeGroups) || !reflect.DeepEqual(f.routes, beforeRoutes) {
+				t.Fatalf("unexpected changes to lists or routes: %v %v %v", f.descr, f.groups, f.routes)
+			}
+			st := m.Status()
+			if st.LastError != "" || f.posts != tc.wantPosts || f.saves != 1 {
+				t.Fatalf("posts=%d saves=%d error=%q", f.posts, f.saves, st.LastError)
+			}
+			if tc.scoped && (st.WarpRoute == nil || st.WarpRoute.Policy != horizonRoutePolicyID ||
+				st.VlessRoute == nil || st.VlessRoute.Policy != horizonRoutePolicyID) {
+				t.Fatalf("routes were not observed in the Horizon policy: WARP=%+v VLESS=%+v", st.WarpRoute, st.VlessRoute)
+			}
+			m.Reconcile(t.Context())
+			if f.posts != tc.wantPosts {
+				t.Fatalf("migration posted again: %d writes", f.posts)
+			}
+			// A user's edit after the upgrade can reuse a previous label.
+			f.descr["nuxk-warp"] = "Horizon WARP"
+			m.Reconcile(t.Context())
+			if f.descr["nuxk-warp"] != "Horizon WARP" || f.posts != tc.wantPosts {
+				t.Fatalf("migration overwrote a later native edit: %q, %d writes", f.descr["nuxk-warp"], f.posts)
+			}
+		})
+	}
+}
+
+func TestReconcileDoesNotSaveUnconfirmedDNSGroupLabel(t *testing.T) {
+	f, m := setup(t, true)
+	seedLegacyDNSGroups(t, f, m, "Horizon WARP", "Horizon VLESS")
+	f.overrideDescription = map[string]string{"nuxk-warp": "Другая подпись"}
+	m.Reconcile(t.Context())
+	if f.posts != 1 || f.saves != 0 ||
+		!strings.Contains(strings.Join(m.Status().Warnings, " "), "не подтвердил имя списка") {
+		t.Fatalf("first pass: posts=%d saves=%d warnings=%v", f.posts, f.saves, m.Status().Warnings)
+	}
+	m.Reconcile(t.Context())
+	if f.posts != 1 || f.saves != 0 || f.descr["nuxk-warp"] != "Другая подпись" {
+		t.Fatalf("second pass: posts=%d saves=%d names=%v", f.posts, f.saves, f.descr)
+	}
+}
+
+func TestReconcileWaitsForBothDNSGroupLabelsBeforeSaving(t *testing.T) {
+	f, m := setup(t, true)
+	seedLegacyDNSGroups(t, f, m, "Horizon WARP", "nuxk Horizon — managed, do not edit")
+	f.overrideDescription = map[string]string{"nuxk-vless": "Другая подпись"}
+	m.Reconcile(t.Context())
+	m.Reconcile(t.Context())
+	if f.posts != 2 || f.saves != 0 || f.descr["nuxk-warp"] != "Horizon WARP / USQUE" {
+		t.Fatalf("mixed readback: posts=%d saves=%d names=%v", f.posts, f.saves, f.descr)
+	}
+	f.overrideDescription = nil
+	f.descr["nuxk-vless"] = "nuxk Horizon — managed, do not edit"
+	m.Reconcile(t.Context())
+	if f.posts != 4 || f.saves != 1 || f.descr["nuxk-vless"] != "Horizon VLESS" {
+		t.Fatalf("recovered migration: posts=%d saves=%d names=%v", f.posts, f.saves, f.descr)
+	}
+}
+
+func TestReconcileRetriesDNSGroupLabelSaveAfterRestart(t *testing.T) {
+	f, m := setup(t, true)
+	seedLegacyDNSGroups(t, f, m, "Horizon WARP", "Horizon VLESS")
+	f.failSave = true
+	m.Reconcile(t.Context())
+	if f.posts != 2 || f.saves != 1 || f.descr["nuxk-warp"] != "Horizon WARP / USQUE" ||
+		!strings.Contains(strings.Join(m.Status().Warnings, " "), "save refused") {
+		t.Fatalf("first pass: posts=%d saves=%d names=%v", f.posts, f.saves, f.descr)
+	}
+	f.failSave = false
+	original := m.B.(*Backend)
+	backend := New(original.URL)
+	backend.Run = f.run
+	restarted := plane.NewManager(backend, m.Store, m.Cfg)
+	restarted.Reconcile(t.Context())
+	restarted.Reconcile(t.Context())
+	if f.posts != 3 || f.saves != 2 || len(restarted.Status().Warnings) != 0 {
+		t.Fatalf("restart should only retry the save: posts=%d saves=%d", f.posts, f.saves)
+	}
+}
+
+func TestPlanOnlyKeepsLegacyDNSGroupLabels(t *testing.T) {
+	f, m := setup(t, false)
+	seedLegacyDNSGroups(t, f, m, "Horizon WARP", "nuxk Horizon — managed, do not edit")
+	m.Reconcile(t.Context())
+	if f.posts != 0 || f.descr["nuxk-warp"] != "Horizon WARP" || f.descr["nuxk-vless"] != "nuxk Horizon — managed, do not edit" {
+		t.Fatalf("plan-only mode changed descriptions: posts=%d names=%v", f.posts, f.descr)
 	}
 }
 

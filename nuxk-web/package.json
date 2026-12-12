@@ -1,7 +1,7 @@
 {
   "name": "nuxk-web",
   "private": true,
-  "version": "0.5.2-beta.7",
+  "version": "0.5.2-beta.8",
   "type": "module",
   "scripts": {
     "vendor": "node scripts/gp-ui.mjs",

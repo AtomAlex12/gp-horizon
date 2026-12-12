@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"nuxk.dev/horizon/core/internal/auth"
@@ -29,6 +30,10 @@ import (
 )
 
 type Deps struct {
+	ConfigPath    string
+	settingsMu    *sync.Mutex
+	PlaneIPv6Deny bool
+	VPNGlobal     bool // boot scope when the device-policy runtime is unavailable
 	Devices       *DeviceScopes
 	Keenetic      *keenetic.Backend
 	Version       string
@@ -66,6 +71,8 @@ var Routes = []Route{
 	{"PUT /api/v1/nfqws2/devices", false, func(d Deps) http.HandlerFunc { return d.handleDeviceScopes }},
 	{"GET /api/v1/devices/policy", false, func(d Deps) http.HandlerFunc { return d.handleHorizonDevicePolicy }},
 	{"PUT /api/v1/devices/policy", false, func(d Deps) http.HandlerFunc { return d.handleHorizonDevicePolicy }},
+	{"GET /api/v1/vpn/policy", false, func(d Deps) http.HandlerFunc { return d.handleVPNPolicy }},
+	{"PUT /api/v1/vpn/policy", false, func(d Deps) http.HandlerFunc { return d.handleVPNPolicy }},
 	{"GET /api/v1/healthz", true, func(Deps) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -77,6 +84,8 @@ var Routes = []Route{
 	{"GET /api/v1/version", false, func(d Deps) http.HandlerFunc { return d.handleVersion }},
 	{"GET /api/v1/info", false, func(d Deps) http.HandlerFunc { return d.handleInfo }},
 	{"GET /api/v1/status", false, func(d Deps) http.HandlerFunc { return d.handleStatus }},
+	{"GET /api/v1/settings", false, func(d Deps) http.HandlerFunc { return d.handleSettings }},
+	{"PUT /api/v1/settings", false, func(d Deps) http.HandlerFunc { return d.handleSettings }},
 	{"GET /api/v1/metrics", false, func(d Deps) http.HandlerFunc { return d.handleMetrics }},
 	{"GET /api/v1/logs", false, func(d Deps) http.HandlerFunc { return d.handleLogs }},
 	{"GET /api/v1/logs/debug", false, func(d Deps) http.HandlerFunc { return d.handleLogsDebug }},
@@ -133,6 +142,7 @@ var Routes = []Route{
 const maxBody = 4 << 20
 
 func NewRouter(d Deps) http.Handler {
+	d.settingsMu = new(sync.Mutex)
 	mux := http.NewServeMux()
 	v1 := http.NewServeMux()
 	for _, rt := range Routes {

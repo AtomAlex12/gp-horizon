@@ -30,6 +30,9 @@ func (s *Service) smartWarpIface() string {
 	if (held && !strict) || s.sd == nil {
 		return ""
 	}
+	if strict && s.sd.o.StrictWarpIface != nil {
+		return s.sd.o.StrictWarpIface()
+	}
 	return s.sd.o.WarpIface()
 }
 

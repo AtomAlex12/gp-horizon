@@ -27,6 +27,11 @@ type desiredState struct {
 	VlessSync      *vlessSyncState `json:"vless_sync,omitempty"`
 }
 
+func (s desiredState) hasPendingConfigurationSave() bool {
+	return s.NativeWarpSave || s.WarpSync != nil && s.WarpSync.SaveRequired ||
+		s.VlessSave != nil && s.VlessSave.Policy != ""
+}
+
 // A VLESS edit made in Horizon is pending until reconciliation checks its
 // scope. Policy is recorded before the first firmware write, so a failed
 // save can be retried even when there are no remaining routing changes.
@@ -36,6 +41,11 @@ type vlessSaveState struct {
 }
 
 const vlessGroup = GroupPrefix + string(ModeVless)
+
+const (
+	KeeneticHorizonPolicy = "PolicyNuxk"
+	KeeneticDefaultPolicy = "default"
+)
 
 type warpSyncState struct {
 	Intent   warpIntent      `json:"intent"`
@@ -320,21 +330,32 @@ func (m *Manager) SetHorizonRoutePolicy(ctx context.Context, enabled bool) error
 	}
 	m.edit.Lock()
 	defer m.edit.Unlock()
+	s, err := m.loadDesiredState()
+	if err != nil {
+		return err
+	}
 	if err := setter.SetHorizonRoutePolicy(ctx, enabled); err != nil {
 		return err
 	}
-	if !enabled {
-		s, err := m.loadDesiredState()
-		if err != nil {
+	policy := KeeneticDefaultPolicy
+	if enabled {
+		policy = KeeneticHorizonPolicy
+	}
+	// The contents and route options move with the table. Preserve both the
+	// native edit baseline and outstanding confirmed-save obligations.
+	changed := false
+	if s.WarpSync != nil && s.WarpSync.Observed.Policy != policy {
+		s.WarpSync.Observed.Policy, changed = policy, true
+	}
+	if s.VlessSync != nil && s.VlessSync.Observed.Policy != policy {
+		s.VlessSync.Observed.Policy, changed = policy, true
+	}
+	if s.VlessSave != nil && s.VlessSave.Policy != "" && s.VlessSave.Policy != policy {
+		s.VlessSave.Policy, changed = policy, true
+	}
+	if changed {
+		if err := m.Store.SaveJSON(stateName, s); err != nil {
 			return err
-		}
-		if s.WarpSync != nil || s.VlessSave != nil || s.VlessSync != nil {
-			s.WarpSync = nil
-			s.VlessSave = nil
-			s.VlessSync = nil
-			if err := m.Store.SaveJSON(stateName, s); err != nil {
-				return err
-			}
 		}
 	}
 	m.Kick()

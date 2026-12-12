@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"nuxk.dev/horizon/core/internal/plane"
+	"nuxk.dev/horizon/core/internal/state"
 )
 
 // Runner runs a command on the router (ip6tables/ipset). Tests fake it.
@@ -61,8 +62,12 @@ type Backend struct {
 	// Addrs lists this box's addresses (net.InterfaceAddrs; tests replace it)
 	Addrs func() ([]net.Addr, error)
 
+	vpnPolicyMu                sync.Mutex
+	vpnGlobalScope             bool
 	routeMu                    sync.Mutex
 	horizonRoutePolicy         bool
+	horizonGlobalRoutes        bool
+	horizonRoutePending        bool
 	routePermitStore           horizonRoutePermitStore
 	routePermits               map[string]bool
 	routePermitManualWireguard string
@@ -77,6 +82,10 @@ type Backend struct {
 	dnsProfileSelected  bool
 	dnsBindingEndpoints map[string]bool
 	dnsScopedSelection  map[dnsRegistration]bool
+	dnsFirewallStore    *state.Store
+	dnsFirewallHook     string
+	dnsFirewallLock     string
+	tunnelPPE           tunnelPPEConfig
 }
 
 func New(url string) *Backend {
@@ -89,6 +98,13 @@ func New(url string) *Backend {
 func (b *Backend) Name() string { return "keenetic" }
 
 const forbiddenRCI = "HTTP 403 — проверьте адрес RCI и права доступа агента. На Ultra KN-1810 с KeeneticOS 5.1.9 проверьте обновление до 5.1.10"
+
+type rciStatusError struct {
+	path string
+	code int
+}
+
+func (e *rciStatusError) Error() string { return fmt.Sprintf("RCI %s: HTTP %d", e.path, e.code) }
 
 // --- RCI transport ------------------------------------------------------------
 
@@ -111,7 +127,7 @@ func (b *Backend) get(ctx context.Context, path string, v any) error {
 		if resp.StatusCode == http.StatusForbidden {
 			return fmt.Errorf("RCI %s: %s", path, forbiddenRCI)
 		}
-		return fmt.Errorf("RCI %s: HTTP %d", path, resp.StatusCode)
+		return &rciStatusError{path: path, code: resp.StatusCode}
 	}
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil
@@ -290,14 +306,7 @@ func (b *Backend) Apply(ctx context.Context, op plane.Op) error {
 			return err
 		}
 		// cosmetic, and not verified on every firmware: never fails the op
-		description := "nuxk Horizon — managed, do not edit"
-		switch op.Group {
-		case "nuxk-warp":
-			description = "Horizon WARP / USQUE"
-		case "nuxk-vless":
-			description = "Horizon VLESS"
-		}
-		_ = b.post(ctx, fqdn(op.Group, map[string]any{"description": description}))
+		_ = b.post(ctx, fqdn(op.Group, map[string]any{"description": dnsGroupDescription(op.Group)}))
 		return nil
 	case plane.OpAddDomains:
 		return b.post(ctx, fqdn(op.Group, map[string]any{"include": addrs(op.Domains, false)}))

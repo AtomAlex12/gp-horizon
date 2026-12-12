@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"nuxk.dev/horizon/core/internal/config"
 	"nuxk.dev/horizon/core/internal/plane/keenetic"
 )
 
@@ -59,6 +60,7 @@ type horizonDeviceView struct {
 	Devices []keenetic.Client `json:"devices"`
 	Warning string            `json:"warning,omitempty"`
 	Legacy  bool              `json:"legacy,omitempty"`
+	Global  bool              `json:"global,omitempty"`
 }
 
 // ConfigureHorizon installs the router runtime before the service starts.
@@ -126,7 +128,7 @@ func (s *DeviceScopes) WatchNativeHorizon(ctx context.Context) {
 }
 
 func (s *DeviceScopes) acceptNativeHorizon(ctx context.Context, current savedHorizonPolicy) (savedHorizonPolicy, error) {
-	if s.nativeHorizon == nil || current.members() == nil {
+	if s.routingScope == config.ScopeGlobal || s.scopeUnknown || s.nativeHorizon == nil || current.members() == nil {
 		return current, nil
 	}
 	actual, err := s.nativeHorizon(ctx)
@@ -163,11 +165,32 @@ func (s *DeviceScopes) loadHorizon() (savedHorizonPolicy, error) {
 
 // HasSavedHorizonPolicy is read before DNS can register an upstream.
 func (s *DeviceScopes) HasSavedHorizonPolicy() (bool, error) {
+	if s.routingScope.Valid() {
+		return true, nil // explicit scope is restored synchronously on startup
+	}
+	if s.withRoutingScope != nil {
+		var pending routingScopeTransition
+		if err := s.store.LoadJSON(routingScopeTransitionState, &pending); err != nil || pending.To.Valid() {
+			return true, err
+		}
+	}
 	p, err := s.loadHorizon()
 	return p.members() != nil, err
 }
 
 func (s *DeviceScopes) restore(ctx context.Context) error {
+	if s.withRoutingScope != nil {
+		if handled, err := s.recoverRoutingScope(ctx); handled {
+			return err
+		}
+		if s.routingScope.Valid() {
+			return s.applyRoutingScope(ctx, s.routingScope, false, false)
+		}
+	}
+	return s.restorePolicy(ctx)
+}
+
+func (s *DeviceScopes) restorePolicy(ctx context.Context) error {
 	current, err := s.loadHorizon()
 	if err != nil {
 		return err
@@ -216,6 +239,9 @@ func (s *DeviceScopes) restore(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if s.routingScope == config.ScopePolicy {
+		return s.startPolicy(ctx, legacy)
+	}
 	return s.apply(ctx, legacy.Mode, legacy.Selected)
 }
 
@@ -239,6 +265,7 @@ func proposedExclusions(legacy deviceScopeView) []string {
 }
 
 func (d Deps) handleHorizonDevicePolicy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	s := d.Devices
 	if s == nil || s.horizon == nil {
 		writeErr(w, http.StatusServiceUnavailable, "device_policy_unavailable", "Общая политика устройств Horizon на этом узле недоступна")
@@ -246,6 +273,26 @@ func (d Deps) handleHorizonDevicePolicy(w http.ResponseWriter, r *http.Request) 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.scopeUnknown && r.Method != http.MethodGet {
+		writeErr(w, http.StatusConflict, "scope_unconfirmed", "Сначала подтвердите режим маршрутизации в настройках Horizon.")
+		return
+	}
+	global, err := s.globalRouting()
+	if err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "device_policy_unavailable", err.Error())
+		return
+	}
+	if global {
+		if r.Method != http.MethodGet {
+			writeErr(w, http.StatusConflict, "global_routing", "Разделение устройств выключено в настройках маршрутизации.")
+			return
+		}
+		writeJSON(w, http.StatusOK, horizonDeviceView{
+			horizonDeviceSelection: horizonDeviceSelection{Excluded: []string{}},
+			Devices:                []keenetic.Client{}, Global: true, Warning: s.warning,
+		})
+		return
+	}
 	legacy, err := s.view(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "device_policy_unavailable", err.Error())

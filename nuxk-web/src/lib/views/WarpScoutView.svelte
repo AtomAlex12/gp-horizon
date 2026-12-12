@@ -20,7 +20,14 @@
     applying: boolean;
   } = $props();
 
-  let options = $state<WarpScoutOptions>({ protocol: 'awg', ipv6: false, full: false, tun_ping: true });
+  let options = $state<WarpScoutOptions>({
+    protocol: 'awg',
+    ipv6: false,
+    full: false,
+    tun_ping: true,
+    speed: true,
+    exclude_node: 'DME',
+  });
   let preview = $state<string[]>([]);
   let previewError = $state('');
   let busy = $state(false);
@@ -271,7 +278,7 @@
           <label class="check"><input type="checkbox" bind:checked={options.tun_ping} /> Измерять пинг и потери в туннеле</label>
           <label class="check"><input type="checkbox" bind:checked={options.speed} /> Измерять скорость скачивания</label>
           {#if !masque}
-            <details><summary>Фильтры узлов и стран</summary>
+            <details open><summary>Фильтры узлов и стран</summary>
               <div class="scout-fields">
                 <label>Включить узлы <input placeholder="FRA, AMS" maxlength="64" bind:value={options.node} /></label>
                 <label>Исключить узлы <input placeholder="WAW" maxlength="64" bind:value={options.exclude_node} /></label>
@@ -297,7 +304,7 @@
             </div>
           </details>
           {#if options.protocol === 'awg'}
-            <details><summary>Параметры AmneziaWG</summary>
+            <details open><summary>Параметры AmneziaWG</summary>
               <div class="scout-fields">
                 <label>Начальный пакет I1 <select bind:value={options.gen_i1}>
                   <option value="">По умолчанию</option>

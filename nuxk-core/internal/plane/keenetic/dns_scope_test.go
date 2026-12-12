@@ -37,6 +37,7 @@ type scopeDNSFixture struct {
 	profiles           map[string]*testNativeDNSProfile
 	nameServerReads    int
 	failNameServerRead int
+	firewall           *dnsFirewallFixture
 }
 
 type testNativeDNSProfile struct {
@@ -50,10 +51,12 @@ func dnsScopeFixture(t *testing.T, records ...testDNSRecord) (*Backend, *scopeDN
 	f := &scopeDNSFixture{
 		records: records, hosts: map[string]string{},
 		profiles: map[string]*testNativeDNSProfile{},
+		firewall: &dnsFirewallFixture{tables: map[string][]string{}},
 	}
 	server := httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(server.Close)
 	b := New(server.URL)
+	b.Run = f.firewall.run
 	b.Addrs = func() ([]net.Addr, error) {
 		return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.2.1"), Mask: net.CIDRMask(24, 32)}}, nil
 	}
@@ -457,8 +460,8 @@ func TestScopedProtectedDNSMigratesAndRestoresWithoutChangingWARP(t *testing.T) 
 	if err := b.SetHorizonDNSClients(ctx, []string{firstClient}, testHorizonDNS); err != nil {
 		t.Fatal(err)
 	}
-	if !f.profiles[dnsHomeProfile].intercept || f.profiles[dnsBypassProfile].intercept {
-		t.Fatal("only the protected DNS profile should intercept external DNS")
+	if f.profiles[dnsHomeProfile].intercept || f.profiles[dnsBypassProfile].intercept {
+		t.Fatal("firmware interception blocks external encrypted DNS in both profiles")
 	}
 	requireDNSRecords(t, f, warp)
 	if err := b.VerifyHorizonDNSBinding(ctx, testHorizonDNS, testWARPDNS); err != nil {
@@ -629,7 +632,7 @@ func TestHorizonDNSSelectionEmptyAndDisabledLifecycle(t *testing.T) {
 	}
 }
 
-func TestHorizonDNSSelectionRepairsDisabledIntercept(t *testing.T) {
+func TestHorizonDNSSelectionMigratesBroadIntercept(t *testing.T) {
 	ctx := context.Background()
 	const selected = "02:00:00:00:00:01"
 	const enable = "dns-proxy filter profile " + dnsHomeProfile + " intercept enable"
@@ -644,19 +647,19 @@ func TestHorizonDNSSelectionRepairsDisabledIntercept(t *testing.T) {
 	if err := (DNSHook{B: b}).Attach(ctx, testHorizonDNS); err != nil {
 		t.Fatal(err)
 	}
-	if _, commands := f.state(); !slices.Contains(commands, enable) {
-		t.Fatal("new protected profile must explicitly enable DNS interception")
+	if f.profiles[dnsHomeProfile].intercept {
+		t.Fatal("a protected profile must allow client DoT and DoH")
 	}
 
 	f.mu.Lock()
-	f.profiles[dnsHomeProfile].intercept = false // state left by an older release
-	f.ignore = enable
+	f.profiles[dnsHomeProfile].intercept = true // state left by hotfix.2
+	f.ignore = strings.Replace(enable, "filter", "no filter", 1)
 	f.mu.Unlock()
 	if err := b.VerifyHorizonDNSBinding(ctx, testHorizonDNS); err == nil {
-		t.Fatal("verification accepted a protected profile with interception disabled")
+		t.Fatal("verification accepted the broad firmware interception")
 	}
 	if err := selectHorizonDNS(t, b, []string{selected}); err == nil {
-		t.Fatal("reapply accepted a router response that did not enable interception")
+		t.Fatal("reapply accepted a router response that left broad interception enabled")
 	}
 	f.mu.Lock()
 	f.ignore = ""
@@ -667,7 +670,7 @@ func TestHorizonDNSSelectionRepairsDisabledIntercept(t *testing.T) {
 	if err := b.VerifyHorizonDNSBinding(ctx, testHorizonDNS); err != nil {
 		t.Fatal(err)
 	}
-	if !f.profiles[dnsHomeProfile].intercept || f.hosts[selected] != dnsHomeProfile ||
+	if f.profiles[dnsHomeProfile].intercept || f.hosts[selected] != dnsHomeProfile ||
 		f.segment != "" || len(f.hosts) != 1 {
 		t.Fatalf("reapply did not repair just the selected host: %+v", f.dnsFilterResponse())
 	}
@@ -737,6 +740,7 @@ func TestHorizonDNSSelectionRestoresHostsAfterRestartAndLegacyRecordsOnReset(t *
 		t.Fatal(err)
 	}
 	restarted := New(b.URL)
+	restarted.Run = f.firewall.run
 	restarted.Addrs = b.Addrs
 	if err := restarted.SetHorizonDNSBinding(ctx, true, testHorizonDNS, testWARPDNS); err != nil {
 		t.Fatal(err)
@@ -770,5 +774,55 @@ func TestHorizonDNSSelectionRestoresHostsAfterRestartAndLegacyRecordsOnReset(t *
 	requireDNSRecords(t, f, testDNSRecord{address: testHorizonDNS}, testDNSRecord{address: testWARPDNS, domain: "example.com"})
 	if len(f.profiles) != 0 || len(f.hosts) != 0 || f.segment != "" || f.engine != "" {
 		t.Fatalf("reset left selected DNS profiles: %+v", f.dnsFilterResponse())
+	}
+}
+
+func TestProtectedHorizonDNSHostsUsesActiveLocalProfileBeforeBinding(t *testing.T) {
+	ctx := context.Background()
+	const selected = "02:00:00:00:00:01"
+	b, f := dnsScopeFixture(t, testDNSRecord{address: testHorizonDNS})
+	f.proxies = map[string]string{"System": "dns_server = 192.168.1.1 .\n"}
+	if err := b.SetHorizonDNSBinding(ctx, true, testHorizonDNS, testWARPDNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := selectHorizonDNS(t, b, []string{selected}); err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(b.URL)
+	restarted.Addrs = b.Addrs
+	_, before := f.state()
+	got, err := restarted.ProtectedHorizonDNSHosts(ctx, testHorizonDNS)
+	if err != nil || !slices.Equal(got, []string{selected}) {
+		t.Fatalf("local protected hosts = %v, %v", got, err)
+	}
+	got, err = restarted.ProtectedHorizonDNSHosts(ctx, testWARPDNS)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("hosts for another local endpoint = %v, %v", got, err)
+	}
+	if _, after := f.state(); !slices.Equal(before, after) {
+		t.Fatalf("reading assignments wrote to RCI: %v", after[len(before):])
+	}
+}
+
+func TestGlobalScopeRestoresSystemDNSFromSelectedProfileAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	b, f := dnsScopeFixture(t, testDNSRecord{address: testHorizonDNS})
+	f.proxies = map[string]string{"System": "dns_server = 192.168.1.1 .\n"}
+	if err := b.SetHorizonDNSBinding(ctx, true, testHorizonDNS, testWARPDNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := selectHorizonDNS(t, b, []string{"02:00:00:00:00:01"}); err != nil {
+		t.Fatal(err)
+	}
+	requireDNSRecords(t, f)
+	restarted := New(b.URL)
+	restarted.Run = f.firewall.run
+	restarted.Addrs = b.Addrs
+	if err := restarted.SetHorizonDNSBinding(ctx, false, testHorizonDNS, testWARPDNS); err != nil {
+		t.Fatal(err)
+	}
+	requireDNSRecords(t, f, testDNSRecord{address: testHorizonDNS})
+	if len(f.profiles) != 0 || len(f.hosts) != 0 || f.segment != "" || f.engine != "" {
+		t.Fatalf("global scope still has per-device DNS profiles: %+v", f.dnsFilterResponse())
 	}
 }

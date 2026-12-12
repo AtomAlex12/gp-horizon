@@ -1,12 +1,11 @@
 <script lang="ts">
   import { api } from '../api';
   import { status, node, setup, pollNow } from '../status.svelte';
-  import { ENGINE_LABEL, ago, fmtDur, planeOf, roleLabel } from '../ui';
+  import { ENGINE_LABEL, ago, fmtDur, roleLabel } from '../ui';
   import UpdateCard from '../UpdateCard.svelte';
-  import ComponentsCard from '../ComponentsCard.svelte';
+  import Settings from './Settings.svelte';
 
-  let { go }: { go: (tab: string) => void } = $props();
-  const plane = $derived(planeOf(status.data));
+  let { go, section }: { go: (tab: string) => void; section: 'overview' | 'settings' } = $props();
   const i = $derived(node.info);
 
   // a dev/stand build logs in with a baked-in token: nothing to log out of
@@ -27,10 +26,17 @@
   }
 </script>
 
+<nav class="seg system-nav" aria-label="Разделы системы">
+  <button type="button" class={{ on: section === 'overview' }} aria-current={section === 'overview' ? 'page' : undefined}
+    onclick={() => go('system')}>Обзор</button>
+  <button type="button" class={{ on: section === 'settings' }} aria-current={section === 'settings' ? 'page' : undefined}
+    onclick={() => go('system/settings')}>Настройки</button>
+</nav>
+
+{#if section === 'settings'}
+  <Settings />
+{:else}
 <UpdateCard />
-
-<ComponentsCard {go} />
-
 <div class="grid g2">
   <section class="card">
     <div class="card-head">
@@ -84,39 +90,20 @@
   </section>
 </div>
 
-<div class="grid g2">
-  <section class="card">
-    <div class="card-head"><h2>Версии</h2></div>
-    <dl class="kv">
-      <dt>nuxk-core</dt><dd class="mono">{status.data?.version ?? '—'}{i?.commit ? ` · ${i.commit}` : ''}</dd>
-      <dt>nuxk-web</dt><dd class="mono">{__APP_VERSION__}{__LITE__ ? ' · lite' : ''}</dd>
-      {#each status.data?.engines ?? [] as e (e.kind)}<dt>{ENGINE_LABEL[e.kind]}</dt><dd class="mono">{e.version || '—'}</dd>{/each}
-      <dt>API</dt><dd class="mono">/api/v1 · OpenAPI</dd>
-    </dl>
-  </section>
-
-  <section class="card">
-    <div class="card-head"><h2>Настройки</h2></div>
-    <p class="hint">
-      В <span class="mono">/opt/etc/nuxk/nuxk.conf</span> на роутере; после правки —
-      <span class="mono">/opt/etc/init.d/S99nuxk-core restart</span>.
-    </p>
-    <dl class="kv keys">
-      <dt class="mono">PLANE_APPLY</dt><dd>{plane ? (plane.apply ? '1 — меняет роутер' : '0 — только план') : 'маршрутизация выключена'}</dd>
-      <dt class="mono">PLANE_V6</dt><dd>deny — IPv6 к доменам из списков не идёт мимо туннеля</dd>
-      <dt class="mono">PLANE_IFACE_WARP</dt><dd class="mono">{plane?.ifaces?.warp || '—'}</dd>
-      <dt class="mono">PLANE_IFACE_VLESS</dt><dd class="mono">{plane?.ifaces?.vless || '—'}</dd>
-      <dt class="mono">INFO_EVERY / PROBE_EVERY</dt><dd>опрос движков / активная проба, с</dd>
-      <dt class="mono">ENGINE_*</dt><dd>пусто — движок выключен</dd>
-    </dl>
-  </section>
-</div>
+<section class="card">
+  <div class="card-head"><h2>Версии</h2></div>
+  <dl class="kv">
+    <dt>nuxk-core</dt><dd class="mono">{status.data?.version ?? '—'}{i?.commit ? ` · ${i.commit}` : ''}</dd>
+    <dt>nuxk-web</dt><dd class="mono">{__APP_VERSION__}{__LITE__ ? ' · lite' : ''}</dd>
+    {#each status.data?.engines ?? [] as e (e.kind)}<dt>{ENGINE_LABEL[e.kind]}</dt><dd class="mono">{e.version || '—'}</dd>{/each}
+    <dt>API</dt><dd class="mono">/api/v1 · OpenAPI</dd>
+  </dl>
+</section>
+{/if}
 
 <style>
-  .keys dd {
-    text-align: left;
-    color: var(--muted);
-  }
+  .system-nav { margin-bottom: 12px; }
+  .system-nav button { min-height: 44px; }
   .note {
     margin-top: 12px;
     display: block;

@@ -13,6 +13,9 @@ import type { components } from './schema';
 
 type S = components['schemas'];
 export type Status = S['Status'];
+export type PollingIntervals = S['PollingIntervals'];
+export type SystemSettings = S['SystemSettings'];
+export type HorizonScope = S['HorizonScope'];
 export type EngineState = S['EngineState'];
 export type EngineInfo = S['EngineInfo'];
 export type EngineKind = S['EngineKind'];
@@ -175,12 +178,19 @@ export type WarpTunnelCheck = S['WarpTunnelCheck'];
 export type NfqwsDeviceSelection = S['NfqwsDevicePolicy'];
 export type NfqwsDevices = S['NfqwsDeviceScope'];
 export type HorizonDevicePolicy = S['HorizonDevicePolicy'];
+export type VpnPolicyView = S['VPNPolicyView'];
+export type VpnPolicyUpdate = S['VPNPolicyUpdate'];
+export type VpnServerPolicy = S['VPNServerPolicy'];
 
 export const api = {
   devicePolicy: (signal?: AbortSignal) =>
     req<HorizonDevicePolicy>('GET', v1('/devices/policy'), undefined, signal),
   setDevicePolicy: (excluded: string[], baseExcluded: string[]) =>
     req<HorizonDevicePolicy>('PUT', v1('/devices/policy'), { excluded, base_excluded: baseExcluded }),
+  vpnPolicy: (signal?: AbortSignal) =>
+    req<VpnPolicyView>('GET', v1('/vpn/policy'), undefined, signal),
+  setVpnPolicy: (update: VpnPolicyUpdate) =>
+    req<VpnPolicyView>('PUT', v1('/vpn/policy'), update),
   nfqwsDevices: (signal?: AbortSignal) =>
     req<NfqwsDevices>('GET', v1('/nfqws2/devices'), undefined, signal),
   setNfqwsDevices: (selection: NfqwsDeviceSelection) =>
@@ -194,6 +204,9 @@ export const api = {
   status: () => req<Status>('GET', v1('/status')),
   info: () => req<NodeInfo>('GET', v1('/info')),
   metrics: () => req<Metrics>('GET', v1('/metrics')),
+  settings: (signal?: AbortSignal) => req<SystemSettings>('GET', v1('/settings'), undefined, signal),
+  savePolling: (intervals: S['PollingUpdate']) => req<SystemSettings>('PUT', v1('/settings'), intervals),
+  saveHorizonScope: (scope: HorizonScope) => req<SystemSettings>('PUT', v1('/settings'), { horizon_scope: scope }),
   logs: (after = 0) => req<LogEntry[]>('GET', v1(`/logs?after=${after}&limit=2000`)),
   logsDebug: () => req<LogDebug>('GET', v1('/logs/debug')),
   setLogsDebug: (on: boolean, minutes = 30) => req<LogDebug>('PUT', v1('/logs/debug'), { on, minutes }),
