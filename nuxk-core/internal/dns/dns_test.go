@@ -475,6 +475,41 @@ func TestStartHandsBackAtOnce(t *testing.T) {
 	}
 }
 
+func TestScopedDNSKeepsProtectionThroughResolverFailure(t *testing.T) {
+	srv, _ := dohServer(t)
+	var down, dead atomic.Bool
+	h := &fakeHook{}
+	addr := freeAddr(t)
+	s := newService(t, srv, Options{
+		Listen: addr, Hook: h, RouterDNS: fakeProxy(t, addr, &dead),
+		KeepProtectedClients: func() bool { return true },
+		Transport: func(Path) http.RoundTripper {
+			return rtFunc(func(r *http.Request) (*http.Response, error) {
+				if down.Load() {
+					return nil, errors.New("network is unreachable")
+				}
+				return srv.Client().Transport.RoundTrip(r)
+			})
+		},
+	})
+	ctx := context.Background()
+	s.set.Enabled = true
+	down.Store(true)
+	s.resume()
+	s.tick(ctx)
+	if st := s.Status(); !st.Attached || st.Suspended || st.Error == "" || h.log() != "" {
+		t.Fatalf("protected devices lost DNS isolation across a failed health check: %+v, hook %q", st, h.log())
+	}
+	down.Store(false)
+	s.tick(ctx)
+	if st := s.Status(); !st.Attached || st.Suspended || st.Error != "" {
+		t.Fatalf("recovery should restore a healthy report: %+v", st)
+	}
+	if _, err := s.SetSettings(ctx, Settings{Enabled: false}); err != nil || !strings.Contains(h.log(), "detach "+addr) {
+		t.Fatalf("explicit disable did not detach: %v, hook %q", err, h.log())
+	}
+}
+
 // Keenetic refuses to take nuxk's DNS back: nothing pretends it did — the
 // forwarder stays attached and answering, and the next check tries again.
 func TestDetachRefusedIsRetried(t *testing.T) {
@@ -664,11 +699,16 @@ func TestSlowAnswersHandBack(t *testing.T) {
 
 func TestWarpDNSFailureKeepsProtectionAttached(t *testing.T) {
 	srv, _ := dohServer(t)
-	var upstreamCalls int
+	var upstreamCalls, firewallChecks int
 	hook := &fakeHook{}
 	s := newService(t, srv, Options{
-		Hook:  hook,
-		Paths: func() []Path { return nil },
+		Hook:                 hook,
+		Paths:                func() []Path { return nil },
+		KeepProtectedClients: func() bool { return true },
+		RepairClientFirewall: func(context.Context) error {
+			firewallChecks++
+			return nil
+		},
 		Transport: func(path Path) http.RoundTripper {
 			upstreamCalls++
 			return srv.Client().Transport
@@ -689,6 +729,9 @@ func TestWarpDNSFailureKeepsProtectionAttached(t *testing.T) {
 	}
 	if upstreamCalls != 0 || hook.count("detach") != 0 || !s.isAttached() || s.Status().Suspended {
 		t.Fatalf("WAN requests=%d, attached=%t, suspended=%t", upstreamCalls, s.isAttached(), s.Status().Suspended)
+	}
+	if firewallChecks != 4 {
+		t.Fatalf("client port 53 checks during strict outage = %d, want 4", firewallChecks)
 	}
 }
 

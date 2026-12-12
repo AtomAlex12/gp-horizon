@@ -393,7 +393,13 @@ func (b *Backend) removeHorizonDNS(ctx context.Context, addresses []string) erro
 	if err == nil && len(records) != 0 {
 		err = errors.New("Keenetic не удалил регистрации DNS Horizon")
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if err := b.syncDNSPort53(ctx, dnsNativeState{}, false); err != nil {
+		return err
+	}
+	return b.removeDNSPort53Hook()
 }
 
 func (b *Backend) readUninstallDNSRecords(ctx context.Context, endpoints map[string]bool, home string) (map[dnsRegistration]bool, error) {

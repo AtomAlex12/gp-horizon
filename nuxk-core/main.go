@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -55,15 +56,18 @@ var (
 
 func main() {
 	var (
-		cfgPath = flag.String("config", "/opt/etc/nuxk/nuxk.conf", "path to config file")
-		listen  = flag.String("listen", "", "override API listen address")
-		webRoot = flag.String("web", "", "dir to serve nuxk-web static build (empty = API only)")
-		debug   = flag.Bool("debug", false, "verbose logging")
-		showVer = flag.Bool("version", false, "print version and exit")
-		logPath = flag.String("log", "", "log file, rotated in-process at 512 KiB (empty = stderr)")
-		verify  = flag.String("verify", "", "check FILE against FILE.sig, the GP Horizon release signature, and exit (1 = not signed by it)")
-		nfqLock = flag.Bool("nfqws2-lock", false, "run the NFQWS2 adapter under its lifecycle lock")
-		cleanup = flag.Bool("cleanup-horizon", false, "remove the agent's Keenetic settings after stopping the agent")
+		cfgPath    = flag.String("config", "/opt/etc/nuxk/nuxk.conf", "path to config file")
+		listen     = flag.String("listen", "", "override API listen address")
+		webRoot    = flag.String("web", "", "dir to serve nuxk-web static build (empty = API only)")
+		debug      = flag.Bool("debug", false, "verbose logging")
+		showVer    = flag.Bool("version", false, "print version and exit")
+		logPath    = flag.String("log", "", "log file, rotated in-process at 512 KiB (empty = stderr)")
+		verify     = flag.String("verify", "", "check FILE against FILE.sig, the GP Horizon release signature, and exit (1 = not signed by it)")
+		nfqLock    = flag.Bool("nfqws2-lock", false, "run the NFQWS2 adapter under its lifecycle lock")
+		cleanup    = flag.Bool("cleanup-horizon", false, "remove the agent's Keenetic settings after stopping the agent")
+		restoreDNS = flag.String("restore-dns-port53", "", "restore Horizon rules after a Keenetic firewall-table rebuild")
+		restorePPE = flag.Bool("restore-tunnel-ppe", false, "restore Horizon's FastNAT exception after a Keenetic firewall-table rebuild")
+		settlePPE  = flag.String("settle-tunnel-ppe", "", "restore and verify the FastNAT exception for a starting tunnel")
 	)
 	flag.Parse()
 	if *nfqLock {
@@ -90,6 +94,20 @@ func main() {
 	}
 	if *cleanup {
 		if err := cleanupHorizon(*cfgPath); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *restoreDNS != "" {
+		if err := restoreDNSFirewall(*cfgPath, *restoreDNS); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *restorePPE || *settlePPE != "" {
+		if err := restoreTunnelPPE(*cfgPath, *settlePPE); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -222,21 +240,21 @@ func main() {
 	defer stop()
 
 	ctl := core.NewController(reg, st, hub, version)
-	if cfg.InfoEvery > 0 {
-		ctl.InfoEvery = cfg.InfoEvery
-	}
-	if cfg.ProbeEvery > 0 {
-		ctl.ProbeEvery = cfg.ProbeEvery
-	}
+	ctl.ConfigurePolling(cfg.Polling())
 
 	// Routing plane: drives the firmware's DNS routing. Off unless configured,
 	// plan-only unless PLANE_APPLY=1.
 	var pm *plane.Manager
 	keeneticAPI := keenetic.New(cfg.Plane.RCI)
 	keeneticAPI.ConfigureHorizonRoutePermits(st, manualNativeWarp)
+	localKeenetic := runtime.GOOS == "linux" && *cfgPath == "/opt/etc/nuxk/nuxk.conf"
 	switch cfg.Plane.Backend {
 	case "", "off":
 	case "keenetic":
+		if localKeenetic {
+			keeneticAPI.ConfigureDNSPort53(st, keenetic.DNSPort53Hook, filepath.Join(cfg.StateDir, "dns-port53.lock"))
+			keeneticAPI.ConfigureTunnelPPE(st, keenetic.TunnelPPEHook, filepath.Join(cfg.StateDir, "tunnel-ppe.lock"))
+		}
 		pc := plane.Config{
 			WarpNativeIface:       nativeWarp,
 			WarpNativeCandidate:   pendingNativeWarp,
@@ -337,13 +355,27 @@ func main() {
 				dnsClients: func(ctx context.Context, ids []string) error {
 					return keeneticAPI.SetHorizonDNSSelection(ctx, ids, cfg.DNSAddr())
 				},
+				previousDNS: func(ctx context.Context) ([]string, error) {
+					return keeneticAPI.ProtectedHorizonDNSHosts(ctx, cfg.DNSAddr())
+				},
 				verifyDNS: func(ctx context.Context) error {
 					return keeneticAPI.VerifyHorizonDNSBinding(ctx, addresses...)
 				},
 			}
 			devices.ConfigureSelectedHorizon(runtime.Apply, scope.NativeHorizon, runtime.Adopt)
+			if cfg.Plane.Apply {
+				devices.ConfigureRoutingScope(cfg.HorizonScope, func(ctx context.Context, global bool, change func() error) error {
+					if global {
+						if err := keeneticAPI.CheckHorizonPolicyRemoval(ctx); err != nil {
+							return err
+						}
+					}
+					return keeneticAPI.WithVPNRoutingScope(ctx, st, global, change)
+				})
+			}
 			if saved, err := devices.HasSavedHorizonPolicy(); saved || err != nil {
 				keeneticAPI.RequireHorizonDNSBinding(true)
+				keeneticAPI.AwaitHorizonRouteScope()
 				// Do not start DNS or the routing reconciler before a saved
 				// policy has had the chance to rebuild its router-side state.
 				restoredDevicePolicy = true
@@ -359,6 +391,10 @@ func main() {
 			if err := devices.Restore(ctx); err != nil {
 				slog.Warn("не удалось восстановить политику устройств", "err", err)
 			}
+		}
+		if pm != nil && localKeenetic {
+			go refreshVPNDNS(ctx, keeneticAPI)
+			go refreshTunnelPPE(ctx, keeneticAPI, cfg.Plane.Apply)
 		}
 		if warpMux != nil {
 			boot, cancel := context.WithTimeout(ctx, 25*time.Second)
@@ -434,11 +470,35 @@ func main() {
 	}
 	if pm != nil {
 		dopt.Hook = keenetic.DNSHook{B: keeneticAPI}
+		dopt.KeepProtectedClients = keeneticAPI.HasProtectedClients
+		dopt.RepairClientFirewall = keeneticAPI.RefreshDNSPort53
 		// SmartDNS (beta): offered on a router; installed by `nuxk dns`
 		if cfg.SmartDNSInit != "" {
+			warpUpdates, unsubscribe := hub.Subscribe()
+			defer unsubscribe()
 			dopt.SmartDNS = &dns.SmartDNSOptions{
 				Script: cfg.SmartDNSInit, Dir: cfg.SmartDNSDir,
-				WarpIface: func() string { return warpIface(hub.Get(), cfg) },
+				WarpIface:   func() string { return warpIface(hub.Get(), cfg) },
+				WarpUpdates: warpUpdates,
+			}
+			if native := warpRuntime.native; native != nil && planeIntent.WarpNativeIface == native.NativeInterface() &&
+				native.KernelInterface() == "nwg"+strings.TrimPrefix(native.NativeInterface(), "Wireguard") {
+				dopt.SmartDNS.StrictWarpIface = func() string {
+					snap := hub.Get()
+					if _, seen := snapEngine(snap, engine.KindUsque); !seen {
+						status := warpMux.Status()
+						if status.Transport == plane.WarpAWG && !status.Pending {
+							iface := warmNativeWARPIface(ctx, native, st)
+							snap = hub.Get()
+							status = warpMux.Status()
+							if _, seen := snapEngine(snap, engine.KindUsque); !seen &&
+								status.Transport == plane.WarpAWG && !status.Pending {
+								return iface
+							}
+						}
+					}
+					return warpIface(snap, cfg)
+				}
 			}
 		}
 		dopt.Domains = func() []string {
@@ -484,6 +544,7 @@ func main() {
 		Addr: cfg.Listen,
 		Handler: api.NewRouter(api.Deps{
 			Keenetic: keeneticAPI, Devices: devices,
+			ConfigPath: *cfgPath, PlaneIPv6Deny: cfg.Plane.V6Deny, VPNGlobal: cfg.HorizonScope == config.ScopeGlobal,
 			Version: version, Commit: commit, Engines: reg, Hub: hub, Ctl: ctl, Plane: pm, Suggest: sg,
 			WebRoot: cfg.WebRoot, Token: cfg.APIToken, Auth: guard, Logs: logs, Debug: dbg,
 			Node:   nd,
@@ -566,6 +627,27 @@ func presence(id string, snap core.Snapshot, d *dns.Service, pm *plane.Manager, 
 		return update.Presence{Installed: sd.Installed, Version: sd.Version}
 	}
 	return update.Presence{}
+}
+
+// Read the selected native tunnel before the first full engine observation.
+// The caller has already matched its saved Keenetic ID to the kernel device.
+func warmNativeWARPIface(ctx context.Context, native *keeneticwg.Adapter, store *state.Store) string {
+	intent, err := store.LoadDesired(engine.KindUsque)
+	if err != nil || (intent.Run != nil && !*intent.Run) || !native.ProfileConfigured() {
+		return ""
+	}
+	iface, err := net.InterfaceByName(native.KernelInterface())
+	if err != nil || iface.Flags&net.FlagUp == 0 {
+		return ""
+	}
+	boot, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	info, err := native.Info(boot)
+	if err != nil || info.Iface != iface.Name || info.Detail["native_admin_state"] != "up" ||
+		!tunnelUp(core.EngineState{Info: info}) {
+		return ""
+	}
+	return iface.Name
 }
 
 // warpIface: WARP's interface as the kernel names it (opkgtun0) — usque's

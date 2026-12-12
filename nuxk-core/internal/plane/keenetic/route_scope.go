@@ -6,11 +6,20 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"nuxk.dev/horizon/core/internal/plane"
 )
 
-const horizonRoutePolicyID = "PolicyNuxk"
+const horizonRoutePolicyID = plane.KeeneticHorizonPolicy
+
+var errRouteScopePending = errors.New("Horizon ещё не подтвердил таблицу маршрутизации")
+
+func (b *Backend) AwaitHorizonRouteScope() {
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+	b.horizonRoutePending = true
+}
 
 type routeKey struct {
 	group string
@@ -53,9 +62,16 @@ func (b *Backend) readRoutes(ctx context.Context, scoped bool) ([]plane.Route, e
 func (b *Backend) observeRoutes(ctx context.Context) ([]plane.Route, string, error) {
 	b.routeMu.Lock()
 	defer b.routeMu.Unlock()
+	if b.horizonRoutePending {
+		return nil, "", errRouteScopePending
+	}
 	global, err := b.readRoutes(ctx, false)
 	if err != nil || !b.horizonRoutePolicy {
-		return global, "", err
+		id := ""
+		if b.horizonGlobalRoutes {
+			id = plane.KeeneticDefaultPolicy
+		}
+		return global, id, err
 	}
 	if slices.ContainsFunc(global, func(r plane.Route) bool { return plane.Owned(r.Group) }) {
 		return nil, "", errors.New("глобальные маршруты Horizon изменились на Keenetic при активной политике устройств")
@@ -162,15 +178,62 @@ func (b *Backend) CheckHorizonRoutePolicy(ctx context.Context) error {
 	return err
 }
 
+// CheckHorizonPolicyRemoval permits the switch only when removing the native
+// policy cannot take routes belonging to another application with it.
+func (b *Backend) CheckHorizonPolicyRemoval(ctx context.Context) error {
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+	var policies map[string]struct {
+		Description string `json:"description"`
+	}
+	if err := b.get(ctx, "ip/policy", &policies); err != nil {
+		return err
+	}
+	current, exists := policies[horizonRoutePolicyID]
+	if !exists {
+		return nil
+	}
+	if current.Description != "Horizon" && current.Description != "nuxk-nfqws2-scope" {
+		return errors.New("KeeneticOS не подтвердил, что политика маршрутизации принадлежит Horizon")
+	}
+	routes, err := b.readRoutes(ctx, true)
+	if err != nil {
+		return err
+	}
+	if slices.ContainsFunc(routes, func(r plane.Route) bool { return !plane.Owned(r.Group) }) {
+		return errors.New("В политике Horizon есть сторонний DNS-маршрут. Перенос остановлен, чтобы сохранить маршрут.")
+	}
+	permits, err := b.readRoutePermits(ctx)
+	if err != nil {
+		return err
+	}
+	owned, err := b.loadRoutePermits()
+	if err != nil {
+		return err
+	}
+	for name, enabled := range permits {
+		if !enabled || owned[name] {
+			continue
+		}
+		managed := slices.ContainsFunc(routes, func(r plane.Route) bool {
+			return strings.EqualFold(r.Interface, name) && b.checkRoutePermitOwner(ctx, r, name) == nil
+		})
+		if !managed {
+			return fmt.Errorf("В политике Horizon действует стороннее разрешение интерфейса %q. Перенос остановлен.", name)
+		}
+	}
+	return nil
+}
+
 // SaveWarpConfiguration persists a confirmed scoped change. The native
 // Keenetic web panel also uses the saved configuration to render DNS routes.
 func (b *Backend) SaveWarpConfiguration(ctx context.Context) error {
 	b.routeMu.Lock()
 	defer b.routeMu.Unlock()
-	if !b.horizonRoutePolicy {
-		return errors.New("политика Horizon для маршрута WARP не активна")
+	if !b.horizonRoutePolicy && !b.horizonGlobalRoutes {
+		return errors.New("режим маршрутизации Horizon не подтверждён")
 	}
-	return b.post(ctx, map[string]any{"parse": "system configuration save"})
+	return b.saveConfigurationLocked(ctx)
 }
 
 // SaveNativeWarpConfiguration persists a confirmed WireGuard interface change.
@@ -178,6 +241,10 @@ func (b *Backend) SaveWarpConfiguration(ctx context.Context) error {
 func (b *Backend) SaveNativeWarpConfiguration(ctx context.Context) error {
 	b.routeMu.Lock()
 	defer b.routeMu.Unlock()
+	return b.saveConfigurationLocked(ctx)
+}
+
+func (b *Backend) saveConfigurationLocked(ctx context.Context) error {
 	return b.post(ctx, map[string]any{"parse": "system configuration save"})
 }
 
@@ -187,8 +254,16 @@ func (b *Backend) SaveNativeWarpConfiguration(ctx context.Context) error {
 func (b *Backend) SetHorizonRoutePolicy(ctx context.Context, enabled bool) error {
 	b.routeMu.Lock()
 	defer b.routeMu.Unlock()
-	if !enabled && !b.horizonRoutePolicy {
-		return nil
+	if !enabled {
+		var policies map[string]any
+		if err := b.get(ctx, "ip/policy", &policies); err != nil {
+			return err
+		}
+		if _, exists := policies[horizonRoutePolicyID]; !exists {
+			b.horizonRoutePolicy, b.horizonGlobalRoutes = false, true
+			b.horizonRoutePending = false
+			return nil
+		}
 	}
 	source, err := b.readRoutes(ctx, !enabled)
 	if err != nil {
@@ -240,6 +315,8 @@ func (b *Backend) SetHorizonRoutePolicy(ctx context.Context, enabled bool) error
 		return err
 	}
 	b.horizonRoutePolicy = enabled
+	b.horizonGlobalRoutes = !enabled
+	b.horizonRoutePending = false
 	return nil
 }
 

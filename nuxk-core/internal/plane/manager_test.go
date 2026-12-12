@@ -46,6 +46,39 @@ func (b ifaceBackend) Observe(context.Context) (Observed, error) {
 }
 func (b ifaceBackend) Apply(context.Context, Op) error { return nil }
 
+type timingBackend struct {
+	ifaceBackend
+	observed chan struct{}
+}
+
+func (b timingBackend) Observe(ctx context.Context) (Observed, error) {
+	select {
+	case b.observed <- struct{}{}:
+	case <-ctx.Done():
+	}
+	return b.ifaceBackend.Observe(ctx)
+}
+
+func TestReconciliationIntervalChangesWhileRunning(t *testing.T) {
+	b := timingBackend{observed: make(chan struct{}, 10)}
+	manager := NewManager(b, memStore{}, Config{Every: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go manager.Run(ctx)
+	awaitPass := func() {
+		t.Helper()
+		select {
+		case <-b.observed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("manager missed its reconciliation interval")
+		}
+	}
+	awaitPass()
+	manager.SetEvery(25 * time.Millisecond)
+	awaitPass()
+	awaitPass()
+}
+
 // The firmware's interfaces, as the last pass saw them: unknown before one,
 // and when the backend can't tell.
 func TestInterface(t *testing.T) {

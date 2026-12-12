@@ -29,6 +29,17 @@
   const all = $derived(cs?.all ?? null);
   const showAll = $derived(!!all && (all.state !== 'done' || Date.now() / 1000 - all.at < 86400));
   const ctlLog = $derived(cs?.run?.log ?? []);
+  type LogChoice = { startedAt: number; open: boolean };
+  let routerLogChoice = $state<LogChoice>();
+  let piLogChoice = $state<LogChoice>();
+  const routerLogOpen = $derived(
+    routerLogChoice && routerLogChoice.startedAt === run?.started_at
+      ? routerLogChoice.open
+      : run?.state === 'failed' || run?.state === 'rolled_back',
+  );
+  const piLogOpen = $derived(
+    piLogChoice && piLogChoice.startedAt === all?.started_at ? piLogChoice.open : all?.state === 'failed',
+  );
   // where «Обновить всё» is: each step as a chip
   const stepChip = (which: 'router' | 'controller') => {
     if (!all) return { label: '', chip: '' };
@@ -135,7 +146,14 @@
         {/if}
         {#if upd.reloading}<p class="hint">Панель обновилась на роутере — загружаю новую…</p>{/if}
         {#if run.log.length}
-          <details open={run.state === 'failed' || run.state === 'rolled_back'}>
+          <details
+            open={routerLogOpen}
+            ontoggle={({ currentTarget }) => {
+              if (currentTarget.open !== routerLogOpen) {
+                routerLogChoice = { startedAt: run.started_at, open: currentTarget.open };
+              }
+            }}
+          >
             <summary class="hint">вывод обновления</summary>
             <pre class="log mono" use:toEnd={run.log}>{run.log.join('\n')}</pre>
           </details>
@@ -164,7 +182,14 @@
           {:else}{all.message}{/if}
         </p>
         {#if all.step !== 'router' && ctlLog.length}
-          <details open={all.state === 'failed'}>
+          <details
+            open={piLogOpen}
+            ontoggle={({ currentTarget }) => {
+              if (currentTarget.open !== piLogOpen) {
+                piLogChoice = { startedAt: all.started_at, open: currentTarget.open };
+              }
+            }}
+          >
             <summary class="hint">вывод обновления на Pi</summary>
             <pre class="log mono" use:toEnd={ctlLog}>{ctlLog.join('\n')}</pre>
           </details>

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"nuxk.dev/horizon/core/internal/config"
 	"nuxk.dev/horizon/core/internal/engine"
 	"nuxk.dev/horizon/core/internal/engine/warp"
 	"nuxk.dev/horizon/core/internal/plane"
@@ -58,9 +59,11 @@ type Controller struct {
 	// them never meets the ISP's DPI, so they prove nothing about nfqws2.
 	Tunneled func() []string
 
-	InfoEvery     time.Duration // cheap Info poll
-	ProbeEvery    time.Duration // active Probe (network cost)
 	EngineTimeout time.Duration // per engine, per tick — one slow engine can't starve the others
+
+	pollMu      sync.Mutex
+	polling     config.PollingIntervals
+	pollChanged chan struct{}
 
 	kick              chan struct{}
 	observationSerial atomic.Uint64
@@ -81,8 +84,8 @@ type Controller struct {
 func NewController(reg *engine.Registry, st *state.Store, hub *Hub, version string) *Controller {
 	return &Controller{
 		Reg: reg, Store: st, Hub: hub, Version: version,
-		InfoEvery:     5 * time.Second,
-		ProbeEvery:    60 * time.Second,
+		polling:       config.DefaultPolling(),
+		pollChanged:   make(chan struct{}, 1),
 		EngineTimeout: 25 * time.Second,
 		kick:          make(chan struct{}, 1),
 		last:          map[engine.Kind]EngineState{},
@@ -100,10 +103,40 @@ func (c *Controller) Kick() {
 	}
 }
 
+// ConfigurePolling loads the configured intervals before the controller starts.
+func (c *Controller) ConfigurePolling(s config.PollingIntervals) {
+	c.pollMu.Lock()
+	defer c.pollMu.Unlock()
+	c.polling = s
+}
+
+func (c *Controller) Polling() config.PollingIntervals {
+	c.pollMu.Lock()
+	defer c.pollMu.Unlock()
+	return c.polling
+}
+
+func (c *Controller) SavePolling(path string, s config.PollingIntervals, planeEverySec *int64) error {
+	c.pollMu.Lock()
+	defer c.pollMu.Unlock()
+	if err := config.SavePolling(path, s, planeEverySec); err != nil {
+		return err
+	}
+	if s != c.polling {
+		c.polling = s
+		select {
+		case c.pollChanged <- struct{}{}:
+		default:
+		}
+	}
+	return nil
+}
+
 // Run blocks until ctx is cancelled. One tick (with probes) fires immediately.
 func (c *Controller) Run(ctx context.Context) {
-	info := time.NewTicker(c.InfoEvery)
-	probe := time.NewTicker(c.ProbeEvery)
+	polling := c.Polling()
+	info := time.NewTicker(time.Duration(polling.InfoEverySec) * time.Second)
+	probe := time.NewTicker(time.Duration(polling.ProbeEverySec) * time.Second)
 	subs := time.NewTicker(time.Hour) // subscriptions: re-read when due
 	defer info.Stop()
 	defer probe.Stop()
@@ -114,6 +147,15 @@ func (c *Controller) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.pollChanged:
+			next := c.Polling()
+			if next.InfoEverySec != polling.InfoEverySec {
+				info.Reset(time.Duration(next.InfoEverySec) * time.Second)
+			}
+			if next.ProbeEverySec != polling.ProbeEverySec {
+				probe.Reset(time.Duration(next.ProbeEverySec) * time.Second)
+			}
+			polling = next
 		case <-info.C:
 			c.tick(ctx, false)
 		case <-c.kick:

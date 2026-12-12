@@ -18,6 +18,10 @@ type Store interface {
 	SaveJSON(name string, v any) error
 }
 
+type dnsGroupNameMigrator interface {
+	MigrateDNSGroupNames(context.Context, Store) error
+}
+
 // Config is the plane's part of nuxk.conf.
 type Config struct {
 	WarpNativeIface       string
@@ -71,12 +75,14 @@ type Manager struct {
 	// Clean up the previous Entware data plane even when the current adapter is native.
 	CleanupInactiveAWG func(context.Context) error
 
-	kick   chan struct{}
-	edit   sync.Mutex // serializes edits, reconciliation and transport changes
-	pushed []string   // last desync list nfqws2 accepted; nil = not pushed yet
-	mu     sync.Mutex // guards st and ifaces: Status never waits for a slow pass
-	st     Status
-	ifaces map[string]bool // the firmware's interfaces, as the last pass saw them; nil = not known
+	kick            chan struct{}
+	intervalChanged chan struct{}
+	every           time.Duration
+	edit            sync.Mutex // serializes edits, reconciliation and transport changes
+	pushed          []string   // last desync list nfqws2 accepted; nil = not pushed yet
+	mu              sync.Mutex // guards st and ifaces: Status never waits for a slow pass
+	st              Status
+	ifaces          map[string]bool // the firmware's interfaces, as the last pass saw them; nil = not known
 }
 
 // Interface: is name among the firmware's interfaces (OpkgTun0), as the last
@@ -92,13 +98,35 @@ func (m *Manager) Interface(name string) (exists, known bool) {
 
 const stateName = "plane"
 
+const DefaultReconcileEvery = 60 * time.Second
+
 func NewManager(b Backend, st Store, cfg Config) *Manager {
 	if cfg.Every <= 0 {
-		cfg.Every = 60 * time.Second
+		cfg.Every = DefaultReconcileEvery
 	}
-	m := &Manager{B: b, Store: st, Cfg: cfg, kick: make(chan struct{}, 1)}
+	m := &Manager{B: b, Store: st, Cfg: cfg, every: cfg.Every,
+		kick: make(chan struct{}, 1), intervalChanged: make(chan struct{}, 1)}
 	m.st = Status{Backend: b.Name(), Apply: cfg.Apply, Ifaces: cfg.Ifaces}
 	return m
+}
+
+func (m *Manager) Every() time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.every
+}
+
+func (m *Manager) SetEvery(every time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if every <= 0 || every == m.every {
+		return
+	}
+	m.every = every
+	select {
+	case m.intervalChanged <- struct{}{}:
+	default:
+	}
 }
 
 func (m *Manager) Status() Status {
@@ -358,15 +386,18 @@ func (m *Manager) Kick() {
 	}
 }
 
-// Run reconciles every Cfg.Every and on Kick until ctx ends.
+// Run reconciles on the adjustable timer and on Kick until ctx ends.
 func (m *Manager) Run(ctx context.Context) {
-	t := time.NewTicker(m.Cfg.Every)
+	t := time.NewTicker(m.Every())
 	defer t.Stop()
 	m.Reconcile(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-m.intervalChanged:
+			t.Reset(m.Every())
+			continue
 		case <-t.C:
 		case <-m.kick:
 		}
@@ -455,7 +486,7 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	}
 	canSyncWarp := observedWarp != nil && obs.Interfaces[iface] && !entwareAWG && !unavailableAWG && !skipFallback
 	if scopedWarp && !canSyncWarp {
-		st.Warnings = append(st.Warnings, "настройки маршрута WARP в политике Horizon пока не подтверждены KeeneticOS")
+		st.Warnings = append(st.Warnings, "настройки маршрута WARP пока не подтверждены KeeneticOS")
 	}
 	intent := desiredWarpIntent(s.Desired, iface)
 	observedIntent := intent
@@ -691,6 +722,17 @@ func (m *Manager) Reconcile(ctx context.Context) {
 	if err := m.saveRouteConfiguration(ctx, &s, warpConfirmed, vlessConfirmed); err != nil {
 		fail(err)
 		return
+	}
+	// A save for DNS group names also persists the whole router configuration.
+	// Wait if any previous route write still needs confirmation.
+	if migrator, ok := m.B.(dnsGroupNameMigrator); ok && !s.hasPendingConfigurationSave() {
+		if err := migrator.MigrateDNSGroupNames(ctx, m.Store); err != nil {
+			message := "не удалось обновить имена списков DNS в KeeneticOS: " + err.Error()
+			st.Warnings = append(st.Warnings, message)
+			if !slices.Contains(prev.Warnings, message) {
+				slog.Warn(message)
+			}
+		}
 	}
 	if !entwareAWG && m.CleanupInactiveAWG != nil {
 		if err := m.CleanupInactiveAWG(ctx); err != nil {

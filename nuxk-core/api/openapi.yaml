@@ -286,6 +286,35 @@ paths:
         "500": {description: Policy persistence failed}
         "503": {description: Device policy is unavailable}
 
+  /api/v1/vpn/policy:
+    get:
+      tags: [agent]
+      operationId: vpnPolicy
+      responses:
+        "200":
+          description: Configured incoming VPN servers and their native Keenetic policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VPNPolicyView" }
+        "503": {description: VPN policy inventory is unavailable}
+    put:
+      tags: [agent]
+      operationId: setVPNPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VPNPolicyUpdate" }
+      responses:
+        "200":
+          description: Applied and saved native VPN policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VPNPolicyView" }
+        "400": {description: Invalid server selection or policy}
+        "409": {description: The target changed or is not writable}
+        "503": {description: Native VPN policy is unavailable or could not be saved}
+
   /api/v1/nfqws2/files:
     get:
       tags: [agent]
@@ -430,6 +459,39 @@ paths:
           description: snapshot
           content: { application/json: { schema: { $ref: "#/components/schemas/Status" } } }
         "401": { $ref: "#/components/responses/Error" }
+
+  /api/v1/settings:
+    get:
+      tags: [agent]
+      operationId: systemSettings
+      summary: Effective agent settings exposed in the panel
+      responses:
+        "200":
+          description: Polling intervals, defaults and routing settings
+          content: { application/json: { schema: { $ref: "#/components/schemas/SystemSettings" } } }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+    put:
+      tags: [agent]
+      operationId: setSystemSettings
+      summary: Save and apply polling intervals or change the Horizon routing scope
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: "#/components/schemas/PollingUpdate"
+                - $ref: "#/components/schemas/HorizonScopeUpdate"
+      responses:
+        "200":
+          description: Saved settings
+          content: { application/json: { schema: { $ref: "#/components/schemas/SystemSettings" } } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
 
   /api/v1/metrics:
     get:
@@ -1196,6 +1258,44 @@ components:
         id: {type: string}
         name: {type: string}
         ipv4: {type: string}
+    VPNPolicyMode:
+      type: string
+      enum: [horizon, direct, other]
+    VPNDNSMode:
+      type: string
+      enum: [route, client]
+    VPNServerPolicy:
+      type: object
+      required: [id, name, interface, mode, writable]
+      properties:
+        id: {type: string}
+        name: {type: string}
+        interface: {type: string}
+        mode: { $ref: "#/components/schemas/VPNPolicyMode" }
+        writable: {type: boolean}
+        reason: {type: string}
+        dns_mode: { $ref: "#/components/schemas/VPNDNSMode" }
+        dns_writable: {type: boolean}
+        dns_resolver: {type: string, enum: [horizon, system, client]}
+        dns_error: {type: string}
+    VPNPolicyView:
+      type: object
+      required: [servers]
+      properties:
+        global: {type: boolean, description: Per-VPN route assignment is suspended.}
+        servers:
+          type: array
+          items: { $ref: "#/components/schemas/VPNServerPolicy" }
+    VPNPolicyUpdate:
+      type: object
+      required: [id, interface, mode, base_mode]
+      properties:
+        id: {type: string}
+        interface: {type: string}
+        mode: {type: string, enum: [horizon, direct]}
+        base_mode: { $ref: "#/components/schemas/VPNPolicyMode" }
+        dns_mode: { $ref: "#/components/schemas/VPNDNSMode" }
+        base_dns_mode: { $ref: "#/components/schemas/VPNDNSMode" }
     HorizonDevicePolicySelection:
       type: object
       required: [excluded]
@@ -1220,6 +1320,7 @@ components:
         - type: object
           required: [devices]
           properties:
+            global: {type: boolean, description: Per-device route assignment is suspended.}
             legacy: {type: boolean, description: Exclusions are a migration proposal derived from the NFQWS2-only policy.}
             warning: {type: string, description: A policy change or restore could not be confirmed.}
             devices:
@@ -1882,6 +1983,48 @@ components:
         last_error: { type: string }
         checked_at: { type: integer }
         applied_at: { type: integer }
+
+    PollingIntervals:
+      type: object
+      additionalProperties: false
+      required: [info_every_sec, probe_every_sec]
+      properties:
+        info_every_sec: { type: integer, minimum: 1, maximum: 9223372036, description: Interval in seconds between engine status reads }
+        probe_every_sec: { type: integer, minimum: 1, maximum: 9223372036, description: Interval in seconds between active probes }
+
+    PollingUpdate:
+      type: object
+      additionalProperties: false
+      required: [info_every_sec, probe_every_sec]
+      properties:
+        info_every_sec: { type: integer, minimum: 1, maximum: 9223372036 }
+        probe_every_sec: { type: integer, minimum: 1, maximum: 9223372036 }
+        plane_every_sec: { type: integer, minimum: 1, maximum: 9223372036 }
+
+    HorizonScope:
+      type: string
+      enum: [global, policy]
+
+    HorizonScopeUpdate:
+      type: object
+      additionalProperties: false
+      required: [horizon_scope]
+      properties:
+        horizon_scope: { $ref: "#/components/schemas/HorizonScope" }
+
+    SystemSettings:
+      type: object
+      required: [polling, defaults, ipv6_deny]
+      properties:
+        polling: { $ref: "#/components/schemas/PollingIntervals" }
+        defaults: { $ref: "#/components/schemas/PollingIntervals" }
+        ipv6_deny: { type: boolean, description: Whether Horizon blocks IPv6 for domains in the tunnel lists }
+        horizon_scope: { $ref: "#/components/schemas/HorizonScope" }
+        horizon_scope_configured: { type: boolean, description: Routing scope was explicitly configured }
+        routing_warning: { type: string, description: A routing transition or restore could not be confirmed }
+        routing_unconfirmed: { type: boolean, description: The mode could not be confirmed on the router }
+        plane_every_sec: { type: integer, description: Current interval between domain route reconciliations, in seconds }
+        plane_every_default_sec: { type: integer, description: Default route reconciliation interval, in seconds }
 
     UpdateSettings:
       type: object

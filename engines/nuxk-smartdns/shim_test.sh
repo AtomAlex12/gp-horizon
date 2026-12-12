@@ -116,7 +116,28 @@ sh "$SHIM" up
 check "up" running
 
 # A failed WARP-only configuration must not revive the direct resolver.
-printf 'bind 192.168.1.1:53053\nserver-https https://9.9.9.9/dns-query\n' | sh "$SHIM" set-config >"$ROOT/out"
+direct_conf() { printf 'bind 192.168.1.1:53053\nserver-https https://9.9.9.9/dns-query\n'; }
+direct_conf | sh "$SHIM" set-config >"$ROOT/out"
+if printf 'bind 1.2.3.4:53053\nconf-file $(reboot)\n' | sh "$SHIM" set-config warp-only >"$ROOT/out" 2>"$ROOT/err"; then
+    check "invalid WARP-only config refused" false
+fi
+check "invalid WARP-only config stopped the direct resolver" sh -c "! sh '$SHIM' info | grep -q '^service.running 1'"
+check "invalid WARP-only config disabled direct DNS at boot" test ! -f "$DIR/on"
+
+direct_conf | sh "$SHIM" set-config >"$ROOT/out"
+mkdir "$ROOT/fail-mv"
+printf '#!/bin/sh\nexit 1\n' >"$ROOT/fail-mv/mv"
+chmod +x "$ROOT/fail-mv/mv"
+if printf 'bind 192.168.1.1:53053\nserver 127.0.0.1:1 -exclude-default-group\n' |
+    PATH="$ROOT/fail-mv:$PATH" sh "$SHIM" set-config warp-only >"$ROOT/out" 2>"$ROOT/err"; then
+    check "failed WARP-only config replacement refused" false
+else
+    check "WARP-only config replacement error reported" grep -q "не удалось заменить конфигурацию" "$ROOT/err"
+fi
+check "failed WARP-only replacement stopped the direct resolver" sh -c "! sh '$SHIM' info | grep -q '^service.running 1'"
+check "failed WARP-only replacement disabled direct DNS at boot" test ! -f "$DIR/on"
+
+direct_conf | sh "$SHIM" set-config >"$ROOT/out"
 check "direct resolver initially running" running
 if printf 'bind 192.168.1.1:53053\nnostart\n' | sh "$SHIM" set-config warp-only >"$ROOT/out" 2>"$ROOT/err"; then
     check "failed WARP-only config refused" false

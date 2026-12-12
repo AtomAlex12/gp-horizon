@@ -32,6 +32,14 @@ func (b *Backend) RequireHorizonDNSBinding(required bool) {
 	b.dnsBindingRequired = required
 }
 
+// HasProtectedClients distinguishes assigned clients from the legacy global
+// resolver setting, whose recovery still lets the router use its own DNS.
+func (b *Backend) HasProtectedClients() bool {
+	b.dnsBindingMu.Lock()
+	defer b.dnsBindingMu.Unlock()
+	return b.dnsBindingLAN && b.dnsProfileActive && (!b.dnsProfileSelected || len(b.dnsProfileClients) != 0)
+}
+
 func (b *Backend) CheckEntwareWarpPolicy() error {
 	b.dnsBindingMu.Lock()
 	defer b.dnsBindingMu.Unlock()
@@ -185,7 +193,7 @@ func (b *Backend) SetHorizonDNSBinding(ctx context.Context, bindLAN bool, addres
 		if err != nil {
 			return err
 		}
-		if native.public && native.segment || b.dnsProfileSelected && b.dnsProfileActive {
+		if native.public && native.home.exists || b.dnsProfileSelected && b.dnsProfileActive {
 			upstream := b.dnsProfileEndpoint
 			if native.home.exists && len(native.home.upstreams) == 1 {
 				upstream = native.home.upstreams[0]
@@ -210,7 +218,7 @@ func (b *Backend) SetHorizonDNSBinding(ctx context.Context, bindLAN bool, addres
 	if err != nil {
 		return b.rollbackDNSBinding(ctx, err, endpoints, home, before, want)
 	}
-	if !bindLAN && native.ownsProfiles() {
+	if !bindLAN {
 		if err := b.applyDNSNativeState(ctx, native, dnsNativeState{}); err != nil {
 			err = b.rollbackDNSBinding(ctx, err, endpoints, home, before, want)
 			return b.rollbackDNSNativeState(ctx, err, native)
@@ -402,6 +410,25 @@ func (b *Backend) SetHorizonDNSSelection(ctx context.Context, selected []string,
 	return b.setHorizonDNSClients(ctx, selected, protectedAddr, true)
 }
 
+// ProtectedHorizonDNSHosts reads the explicit host assignments already using
+// the local Horizon resolver, including before this process sets up its binding.
+func (b *Backend) ProtectedHorizonDNSHosts(ctx context.Context, protectedAddr string) ([]string, error) {
+	b.dnsBindingMu.Lock()
+	defer b.dnsBindingMu.Unlock()
+	endpoint, err := b.dnsEndpoint(protectedAddr)
+	if err != nil {
+		return nil, err
+	}
+	native, err := b.readDNSNativeState(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	if !native.public || !slices.Equal(native.home.upstreams, []string{endpoint}) {
+		return nil, nil
+	}
+	return native.protectedHosts, nil
+}
+
 func (b *Backend) setHorizonDNSClients(ctx context.Context, ids []string, protectedAddr string, selected bool) error {
 	b.dnsBindingMu.Lock()
 	defer b.dnsBindingMu.Unlock()
@@ -544,8 +571,15 @@ func (b *Backend) readDNSNativeState(ctx context.Context, requireExclusive bool)
 		}
 		seen[mac.String()] = true
 	}
+	homeID := b.dnsBindingHome
+	if homeID == "" && len(filter.Assign.Interface.Profiles) != 0 {
+		homeID, err = b.dnsHomeID(ctx)
+		if err != nil {
+			return dnsNativeState{}, err
+		}
+	}
 	for _, entry := range filter.Assign.Interface.Profiles {
-		if !isDNSHome(entry.Interface, b.dnsBindingHome) || entry.Profile != dnsHomeProfile || !state.home.exists || state.segment {
+		if !isDNSHome(entry.Interface, homeID) || entry.Profile != dnsHomeProfile || !state.home.exists || state.segment {
 			return dnsNativeState{}, errors.New("DNS Horizon: обнаружено стороннее назначение DNS-профиля сегмента")
 		}
 		state.segment = true
@@ -634,12 +668,12 @@ func (b *Backend) protectedDNSState(ctx context.Context, protected string, clien
 		}
 		return dnsNativeState{
 			public: true, protectedHosts: clients,
-			home: dnsNativeProfile{exists: true, intercept: true, upstreams: []string{protected}},
+			home: dnsNativeProfile{exists: true, upstreams: []string{protected}},
 		}, nil
 	}
 	state := dnsNativeState{
 		public: true, segment: true, hosts: clients,
-		home: dnsNativeProfile{exists: true, intercept: true, upstreams: []string{protected}},
+		home: dnsNativeProfile{exists: true, upstreams: []string{protected}},
 	}
 	if len(clients) != 0 {
 		ordinary, err := b.ordinaryDNSUpstreams(ctx, protected)
@@ -717,10 +751,24 @@ func (b *Backend) verifyProtectedDNSProfiles(ctx context.Context, registered map
 	if !state.equals(want) {
 		return errors.New("DNS Horizon: назначения защищённого DNS и обхода не совпадают с настройками")
 	}
-	return nil
+	return b.syncDNSPort53(ctx, want, true)
 }
 
 func (b *Backend) applyDNSNativeState(ctx context.Context, have, want dnsNativeState) error {
+	if want.home.exists && !want.home.intercept {
+		// Install capture before disabling the older firmware intercept.
+		if err := b.syncDNSPort53(ctx, want, false); err != nil {
+			return err
+		}
+		return b.writeDNSNativeState(ctx, have, want)
+	}
+	if err := b.writeDNSNativeState(ctx, have, want); err != nil {
+		return err
+	}
+	return b.syncDNSPort53(ctx, dnsNativeState{}, false)
+}
+
+func (b *Backend) writeDNSNativeState(ctx context.Context, have, want dnsNativeState) error {
 	if have.equals(want) {
 		return nil
 	}

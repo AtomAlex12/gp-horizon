@@ -103,6 +103,23 @@ halt() {
     rm -f "$PIDFILE"
 }
 
+down() {
+    removed=1
+    rm -f "$ON" || removed=0
+    halt
+    [ "$removed" = 1 ]
+}
+
+config_error() {
+    if [ "$strict" = warp-only ]; then
+        # Refusing a strict configuration must not leave the previous
+        # resolver running or its configuration available for the next boot.
+        down || die "$* — не удалось отключить прежний SmartDNS"
+        rm -f "$CONF" "$CONF.prev" || die "$* — не удалось удалить прежнюю конфигурацию"
+    fi
+    die "$*"
+}
+
 info() {
     running=0
     pid_out=""
@@ -127,32 +144,41 @@ info() {
 
 # set-config < smartdns.conf
 set_config() {
-    [ -x "$SMARTDNS_BIN" ] || die "SmartDNS не установлен: $SMARTDNS_BIN — поставьте его командой nuxk dns"
-    mkdir -p "$DIR"
+    strict=${1:-}
+    [ -x "$SMARTDNS_BIN" ] || config_error "SmartDNS не установлен: $SMARTDNS_BIN — поставьте его командой nuxk dns"
+    mkdir -p "$DIR" || config_error "set-config: не удалось открыть каталог конфигурации"
     STAGE="$DIR/.stage.conf"
-    cat >"$STAGE"
+    cat >"$STAGE" || config_error "set-config: не удалось записать конфигурацию"
     [ -s "$STAGE" ] || {
         rm -f "$STAGE"
-        die "set-config: пустая конфигурация"
+        config_error "set-config: пустая конфигурация"
     }
     # the configuration nuxk writes has only these words in it: no shell, no paths elsewhere
     if grep -v '^#' "$STAGE" | grep -q '[;`$|&<>]'; then
         rm -f "$STAGE"
-        die "set-config: в конфигурации недопустимые символы"
+        config_error "set-config: в конфигурации недопустимые символы"
     fi
-    touch "$ON"
-    if tracked_running && [ -f "$CONF" ] && [ "$(cat "$STAGE")" = "$(cat "$CONF")" ]; then
+    if tracked_running && stage_text=$(cat "$STAGE") && conf_text=$(cat "$CONF") &&
+        [ "$stage_text" = "$conf_text" ]; then
+        touch "$ON" || config_error "set-config: не удалось включить SmartDNS"
         rm -f "$STAGE"
         echo "unchanged"
         return 0
     fi
     had=""
-    if [ "${1:-}" != warp-only ] && [ -f "$CONF" ]; then
-        had=1
-        cp -p "$CONF" "$CONF.prev"
+    if [ "$strict" = warp-only ]; then
+        down || die "set-config: не удалось отключить прежний SmartDNS"
+        mv "$STAGE" "$CONF" || config_error "set-config: не удалось заменить конфигурацию"
+        touch "$ON" || config_error "set-config: не удалось включить SmartDNS"
+    else
+        touch "$ON"
+        if [ -f "$CONF" ]; then
+            had=1
+            cp -p "$CONF" "$CONF.prev"
+        fi
+        halt
+        mv "$STAGE" "$CONF"
     fi
-    halt
-    mv "$STAGE" "$CONF"
     if (run) 2>"$DIR/.start.err"; then
         rm -f "$CONF.prev" "$DIR/.start.err"
         echo "applied"
@@ -177,10 +203,7 @@ up)
     mkdir -p "$DIR" && touch "$ON"
     run
     ;;
-down)
-    rm -f "$ON"
-    halt
-    ;;
+down) down ;;
 start)
     # at boot: only when it's chosen in the panel
     [ -f "$ON" ] || exit 0
