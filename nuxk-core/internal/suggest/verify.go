@@ -20,7 +20,11 @@ func (s *Service) verifyDue(ctx context.Context) {
 	now := s.now().Unix()
 	s.mu.Lock()
 	var pick *Item
+	var paused []Item
 	for _, it := range s.items {
+		if it.State == StateAccepted && it.VerifyDue == 0 && s.Router != nil {
+			paused = append(paused, *it)
+		}
 		if it.State == StateAccepted && it.VerifyDue != 0 && it.VerifyDue <= now && (pick == nil || it.VerifyDue < pick.VerifyDue) {
 			pick = it
 		}
@@ -30,6 +34,34 @@ func (s *Service) verifyDue(ctx context.Context) {
 		it = *pick
 	}
 	s.mu.Unlock()
+	// Only consult the local list index. No network probes while removed,
+	// including items already paused by a previous version.
+	if len(paused) > 0 {
+		domains := make([]string, len(paused))
+		for i := range paused {
+			domains[i] = paused[i].Domain
+		}
+		modes := s.Router.ModesOf(domains)
+		s.mu.Lock()
+		changed := false
+		for _, old := range paused {
+			m := string(modes[old.Domain])
+			if _, ok := modeVia[m]; !ok {
+				continue
+			}
+			cur := s.items[old.Domain]
+			if cur != nil && cur.State == StateAccepted && cur.AcceptedAt == old.AcceptedAt && cur.VerifyDue == 0 {
+				cur.Accepted, cur.Next, cur.Interim = m, "", ""
+				cur.Verified, cur.VerifiedAt, cur.VerifyDue = false, 0, now+int64(verifyAfter.Seconds())
+				cur.VerifyNote = "Домен снова в списках Horizon. Проверю маршрут после применения."
+				changed = true
+			}
+		}
+		if changed {
+			s.saveLocked()
+		}
+		s.mu.Unlock()
+	}
 	if pick != nil {
 		s.verify(ctx, it)
 	}
@@ -74,6 +106,8 @@ func (s *Service) verify(ctx context.Context, it Item) {
 			c.VerifyNote, c.VerifyDue = note, now.Add(verifyWait).Unix()
 			if stop {
 				c.VerifyDue = 0
+				c.Verified, c.VerifiedAt = false, 0
+				c.Next, c.Interim = "", ""
 			}
 			return changed
 		})
@@ -175,7 +209,7 @@ func (s *Service) applied(it Item) (note string, stop bool) {
 	}
 	where := s.Router.Covered(it.Domain)
 	if where == "" {
-		return "Домен убран из списков — проверка остановлена.", true
+		return "Домен убран из списков. Проверка возобновится после возвращения в Horizon.", true
 	}
 	if s.Router.ModeOf(it.Domain) == "" { // none of nuxk's lists: the person's own Keenetic group
 		return "Домен теперь в другом списке (" + where + ") — nuxk такие не проверяет, проверка остановлена.", true

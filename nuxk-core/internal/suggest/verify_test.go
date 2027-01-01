@@ -143,6 +143,32 @@ func TestVerifyWaitsForThePlane(t *testing.T) {
 	}
 }
 
+func TestVerifyResumesAfterReturn(t *testing.T) {
+	for _, mode := range []plane.Mode{plane.ModeDesync, plane.ModeWarp} {
+		s, p, rt, c := accepted(t, "desync")
+		rt.added = nil
+		c.advance(verifyAfter)
+		s.verifyDue(context.Background())
+		c.advance(reverifyEvery)
+		s.verifyDue(context.Background())
+		if len(p.calls) != 0 || item(t, s, "x.example").VerifyDue != 0 {
+			t.Fatal("probed removed domain")
+		}
+		rt.added = []string{string(mode) + ":x.example"}
+		p.set("x.example", modeVia[string(mode)], opened(300, 0))
+		s.verifyDue(context.Background())
+		it := item(t, s, "x.example")
+		if it.Accepted != string(mode) || it.VerifyDue != c.t.Add(verifyAfter).Unix() || len(p.calls) != 0 {
+			t.Fatalf("return: %+v", it)
+		}
+		c.advance(verifyAfter)
+		s.verifyDue(context.Background())
+		if !item(t, s, "x.example").Verified {
+			t.Fatalf("no successful check after return: %v", p.calls)
+		}
+	}
+}
+
 func TestDismissedNeverVerified(t *testing.T) {
 	p := newFake()
 	p.set("x.example", probe.ViaDirect, sniCut())

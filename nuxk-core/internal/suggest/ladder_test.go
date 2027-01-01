@@ -9,6 +9,17 @@ import (
 	"nuxk.dev/horizon/core/internal/probe"
 )
 
+func TestDescribeTLSTimeouts(t *testing.T) {
+	m := probe.Result{Via: probe.ViaDirect, TCP: true, TLSFail: probe.FailTimeout, TLSTimeouts: 2, Tries: 2}
+	if got := describe(judged{m: m}).Result; !strings.Contains(got, "TLS в 2 из 2") {
+		t.Fatal(got)
+	}
+	m.Skipped = "offline"
+	if got := describe(judged{m: m}).Result; strings.Contains(got, "TLS в") {
+		t.Fatal(got)
+	}
+}
+
 func TestLadder(t *testing.T) {
 	const (
 		D = probe.ViaDirect

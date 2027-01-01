@@ -134,7 +134,7 @@ func (l *ladder) afterDirect(ctx context.Context) {
 	case d.TCP && d.Neutral != nil && !*d.Neutral:
 		l.provider(ctx, probe.VerdictIP, true, "Адрес принимает подключение, но рукопожатие TLS не проходит ни с каким именем — похоже на блокировку по IP.")
 	case d.TCP:
-		l.provider(ctx, probe.VerdictSNI, true, "Соединение обрывается на имени сайта (SNI), а на нейтральное имя тот же адрес отвечает — это DPI провайдера.")
+		l.provider(ctx, probe.VerdictSNI, true, "TLS с именем сайта не проходит, а на нейтральное имя тот же адрес отвечает. Возможна фильтрация по SNI.")
 	default:
 		why := "Адрес сайта напрямую не отвечает (" + failText[d.TCPFail] + ") — похоже на блокировку по IP."
 		if l.desync {
@@ -316,6 +316,9 @@ func describe(j judged) Path {
 		p.Result = fmt.Sprintf("ошибка сервера (HTTP %d)", m.Status)
 	default:
 		p.Result = fmt.Sprintf("не открывается нормально (HTTP %d)", m.Status)
+	}
+	if m.Skipped == "" && m.TLSTimeouts > 0 {
+		p.Result += fmt.Sprintf(". TCP установлено, но истекло время ожидания TLS в %d из %d попыток", m.TLSTimeouts, m.Tries)
 	}
 	return p
 }

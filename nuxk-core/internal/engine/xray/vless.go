@@ -143,7 +143,9 @@ type obj = map[string]any
 // Which traffic enters the TUN device is the router's business (Keenetic
 // routes the VLESS list to OpkgTunN); xray's own connection to the server
 // takes the ordinary default route.
-func Render(s Server) ([]byte, error) {
+func Render(s Server) ([]byte, error) { return render(s, false) }
+
+func render(s Server, masque bool) ([]byte, error) {
 	if err := s.validate(); err != nil {
 		return nil, err
 	}
@@ -183,18 +185,22 @@ func Render(s Server) ([]byte, error) {
 		}
 		stream["xhttpSettings"] = obj{"path": s.Path, "host": s.HostHeader, "mode": mode}
 	}
-	cfg := obj{
-		"log": obj{"loglevel": "warning"},
-		"outbounds": []any{
-			obj{
-				"tag": "vless", "protocol": "vless",
-				"settings":       obj{"vnext": []any{obj{"address": s.Host, "port": s.Port, "users": []any{user}}}},
-				"streamSettings": stream,
-			},
-			obj{"tag": "direct", "protocol": "freedom"},
+	outbounds := []any{
+		obj{
+			"tag": "vless", "protocol": "vless",
+			"settings":       obj{"vnext": []any{obj{"address": s.Host, "port": s.Port, "users": []any{user}}}},
+			"streamSettings": stream,
 		},
+		obj{"tag": "direct", "protocol": "freedom"},
 	}
-	return json.MarshalIndent(cfg, "", "  ")
+	if masque {
+		stream["sockopt"] = obj{"dialerProxy": "warp-masque"}
+		outbounds = append(outbounds, obj{
+			"tag": "warp-masque", "protocol": "socks",
+			"settings": obj{"servers": []any{obj{"address": "127.0.0.1", "port": 39191}}},
+		})
+	}
+	return json.MarshalIndent(obj{"log": obj{"loglevel": "warning"}, "outbounds": outbounds}, "", "  ")
 }
 
 // meta is what S52xray-nuxk reports back in info (config.* keys): one

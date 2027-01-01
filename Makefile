@@ -4,7 +4,7 @@
 #   make check      version + gofmt + vet + tests + web typecheck + installers (what CI runs)
 #   make release    dist/nuxk-horizon-<ver>/: everything the installers download —
 #                   nuxk-core per arch, web full/lite, router init + engine adapters,
-#                   usque ipk per arch, WARPSCOUT for arm64/amd64, nuxk-controller,
+#                   usque ipk per arch, WARPSCOUT for mipsel/arm64/amd64, nuxk-controller,
 #                   nuxk-lite.sh / nuxk-full.sh,
 #                   SHA256SUMS; release.yml builds the controller image from it,
 #                   adds the image's digest and signs SHA256SUMS
@@ -52,7 +52,7 @@ release: version-check
 	rm -rf $(OUT) && mkdir -p $(OUT)
 	cp nuxk-core/dist/nuxk-core-* $(OUT)/
 	# router files next to the agent: its init script and the engine adapters
-	cp nuxk-core/fs/opt/etc/init.d/S99nuxk-core engines/nuxk-nfqws2/S51nfqws2-nuxk engines/nuxk-xray/S52xray-nuxk engines/nuxk-smartdns/S53smartdns-nuxk $(OUT)/
+	cp nuxk-core/fs/opt/etc/init.d/S99nuxk-core engines/nuxk-nfqws2/S51nfqws2-nuxk engines/nuxk-xray/S52xray-nuxk engines/nuxk-xray/S50nuxk-vless-masque engines/nuxk-smartdns/S53smartdns-nuxk $(OUT)/
 	cp engines/nuxk-amneziawg/warp-awg-device $(OUT)/
 	$(MAKE) scout-release
 	# the installers, stamped with this release (they download from it)

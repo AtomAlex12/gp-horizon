@@ -59,6 +59,9 @@ func (p *Prober) Way(ctx context.Context, domain string, ip net.IP, via Via) Res
 			return r
 		}
 		r.Tries++
+		if s.tcp && !s.tls && s.tlsFail == FailTimeout && ctx.Err() == nil {
+			r.TLSTimeouts++
+		}
 		if i == 0 {
 			first = s
 			r.TCP, r.TCPFail, r.TLS, r.TLSFail = s.tcp, s.tcpFail, s.tls, s.tlsFail

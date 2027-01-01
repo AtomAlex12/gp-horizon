@@ -1,0 +1,90 @@
+#!/bin/sh
+# GP Horizon managed VLESS MASQUE v1
+# Separate from S51usque. Never run or stop a tunnel owned by that adapter.
+umask 077
+R="$NUXK_ROOT"
+BIN="$R/opt/usr/bin/usque"
+SESSION="$R/opt/etc/usque/session.conf"
+RUN="$R/opt/var/run"
+PID="$RUN/nuxk-vless-masque.pid"
+LOCK="$R/tmp/nuxk-vless-masque.lock"
+PORT=39191
+
+fail() { echo "$*" >&2; exit 1; }
+ours() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1;; esac
+    [ -r "/proc/$1/cmdline" ] || return 1
+    [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$BIN" ] || [ -n "$R" ] || return 1
+    args=$(tr '\000' '\n' <"/proc/$1/cmdline" 2>/dev/null)
+    [ -z "$R" ] || args=$(printf '%s\n' "$args" | tail -n 10)
+    [ "$args" = "$(printf '%s\n' "$BIN" socks --config "$SESSION" --bind 127.0.0.1 --port "$PORT" --connect-port 1701)" ]
+}
+
+running() {
+    child=$(cat "$PID" 2>/dev/null)
+    ours "$child"
+}
+
+listening() {
+    # Match the socket inode as well as its loopback address and owner.
+    for inode in $(awk '($2=="0100007F:9917" || $2=="7F000001:9917") && $4=="0A" {print $10}' /proc/net/tcp); do
+        for fd in /proc/"$child"/fd/*; do
+            [ "$(readlink "$fd" 2>/dev/null)" != "socket:[$inode]" ] || return 0
+        done
+    done
+    return 1
+}
+
+stop_proxy() {
+    if running; then
+        kill "$child" 2>/dev/null
+        i=0
+        while ours "$child"; do
+            [ "$i" -lt 5 ] || fail "USQUE не завершился, PID сохранён"
+            sleep 1
+            i=$((i + 1))
+        done
+    fi
+    rm -f "$PID"
+}
+
+start_proxy() {
+    if running && listening; then return 0; fi
+    [ -x "$BIN" ] && [ -s "$SESSION" ] || fail "Нужны USQUE и сессия WARP"
+    stop_proxy
+    (
+        trap '' HUP
+        exec "$BIN" socks --config "$SESSION" --bind 127.0.0.1 --port "$PORT" --connect-port 1701
+    ) </dev/null >/dev/null 2>&1 &
+    child=$!
+    echo "$child" >"$PID" || { kill "$child"; fail "Не удалось записать PID USQUE"; }
+    i=0
+    while [ "$i" -lt 12 ]; do
+        sleep 1
+        running || break
+        listening && return 0
+        i=$((i + 1))
+    done
+    stop_proxy
+    fail "MASQUE не открыл локальный SOCKS на 127.0.0.1:39191 (UDP 1701)"
+}
+
+mkdir -p "$RUN" "$R/tmp" || exit 1
+case "$1" in
+status) running && listening; exit $? ;;
+start|restart|stop) ;;
+*) fail "Доступно start, restart, stop, status" ;;
+esac
+mkdir "$LOCK" 2>/dev/null || fail "Служба MASQUE уже выполняет операцию"
+trap 'rmdir "$LOCK"' EXIT
+trap 'exit 1' INT TERM HUP
+case "$1" in
+start)
+    if [ -d "$R/opt/etc/init.d/.nuxk-vless-direct" ] &&
+       ! grep -qx 'masque 1' "$R/opt/etc/xray/nuxk.meta" 2>/dev/null && [ "$0" = "$R/opt/etc/init.d/S50nuxk-vless-masque" ]; then
+        exit 0
+    fi
+    start_proxy ;;
+restart) stop_proxy && start_proxy ;;
+stop) stop_proxy ;;
+esac
