@@ -63,10 +63,11 @@ type Result struct {
 	Iface   string
 	Skipped string // why the measurement could not be completed
 
-	TCP     bool
-	TCPFail Fail
-	TLS     bool
-	TLSFail Fail
+	TCP         bool
+	TCPFail     Fail
+	TLS         bool
+	TLSFail     Fail
+	TLSTimeouts int `json:"-"` // all attempts, not just the first one
 	// Neutral is set only when TLS failed after TCP worked: did the same IP
 	// complete a handshake for an unrelated name? true = only the real name is
 	// cut (SNI filter); false = the IP itself is cut.

@@ -90,6 +90,20 @@ func prober(direct *httptest.Server, tunnels map[Via]*httptest.Server, skip map[
 	}
 }
 
+func TestTLSHandshakeTimeout(t *testing.T) {
+	p := &Prober{Timeout: 100 * time.Millisecond, Samples: 2, NoFreeze: true,
+		Dial: func(ctx context.Context, via Via, addr string) (net.Conn, error) {
+			client, server := net.Pipe()
+			go func() { defer server.Close(); _, _ = io.Copy(io.Discard, server) }()
+			return client, nil
+		},
+	}
+	r := p.Way(context.Background(), "example.test", net.ParseIP("203.0.113.1"), ViaDirect)
+	if !r.TCP || r.TLS || r.TLSFail != FailTimeout || r.TLSTimeouts != r.Tries || r.Tries == 0 || r.HTTPFail != FailNone {
+		t.Fatalf("TLS stall: %+v", r)
+	}
+}
+
 func TestOpensDirectNoTunnelProbe(t *testing.T) {
 	p := prober(site(t, 200, "ok"), nil, nil)
 	r := p.Check(context.Background(), "example.test")

@@ -7,6 +7,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -170,6 +173,44 @@ func TestSetConfigVlessURI(t *testing.T) {
 	var c map[string]any
 	if err := json.Unmarshal([]byte(conf), &c); err != nil {
 		t.Fatalf("config is not JSON: %v", err)
+	}
+}
+
+func TestMasqueReimport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX executable permissions")
+	}
+	f := &fakeRunner{}
+	a := New(t.TempDir()+"/S52xray-nuxk", "opkgtun1")
+	a.x = f
+	for i, enabled := range []bool{false, true, true, false, false} {
+		if i == 1 {
+			if err := os.WriteFile(a.masqueService, []byte("#!/bin/sh\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 3 {
+			if err := os.Mkdir(filepath.Join(filepath.Dir(a.masqueService), ".nuxk-vless-direct"), 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if i == 4 {
+			if err := os.Remove(a.masqueService); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := a.SetConfig(context.Background(), map[string]string{"vless_uri": realityLink}); err != nil {
+			t.Fatal(err)
+		}
+		head, body, _ := strings.Cut(f.inputs[i], "---\n")
+		if strings.Contains(head, "masque 1\n") != enabled {
+			t.Fatal("wrong service marker")
+		}
+		for _, field := range []string{`"dialerProxy": "warp-masque"`, `"protocol": "socks"`, `"address": "127.0.0.1"`, `"port": 39191`} {
+			if strings.Contains(body, field) != enabled {
+				t.Fatalf("wrong outbound %s", field)
+			}
+		}
 	}
 }
 

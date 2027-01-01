@@ -82,6 +82,18 @@ check "traffic from the device" "$(kv traffic.rx_bytes)/$(kv traffic.tx_bytes)" 
 check "no staging left" "$(ls -A "$ROOT/opt/etc/xray" | grep -c 'stage\|prev' || true)" "0"
 check "tun inbound in its own file" "$(grep -c '"name": "opkgtun1"' "$ROOT/opt/etc/xray/tun.json")" "1"
 pid0=$(cat "$ROOT/opt/var/run/xray.pid")
+# Simulate pidof on a router where xray is a native executable.
+printf '#!/bin/sh\necho %s\n' "$pid0" >"$ROOT/bin/pidof"
+chmod +x "$ROOT/bin/pidof"
+echo "$$" >"$ROOT/opt/var/run/xray.pid"
+check "foreign PID ignored" "$(kv service.running)" "0"
+PATH="$ROOT/bin:$PATH" sh "$SHIM" start
+check "orphan adopted, no duplicate" "$(kv service.pid)" "$pid0"
+rm "$ROOT/bin/pidof"
+mkdir "$ROOT/tmp/nuxk-xray.lock"
+if sh "$SHIM" restart >/dev/null 2>&1; then echo "FAIL concurrent restart"; exit 1; fi
+rmdir "$ROOT/tmp/nuxk-xray.lock"
+check "busy leaves process untouched" "$(kv service.pid)" "$pid0"
 check "same config: no restart" "$(conf 203.0.113.9 | sh "$SHIM" set-config)" "unchanged"
 check "same config: same process" "$(cat "$ROOT/opt/var/run/xray.pid")" "$pid0"
 check "new server while running" "$(conf 203.0.113.10 | sh "$SHIM" set-config)" "applied"
@@ -157,6 +169,18 @@ check "ndm: someone else's says why" "$(sh "$SHIM" start 2>&1 | grep -c 'не с
 check "ndm: someone else's never touched" "$(grep -vc '^show' "$ROOT/ndmc.log" || true)" "0"
 check "xray still runs on it" "$(kv tunnel.state)" "connected"
 export NDMC="$ROOT/bin/no-ndmc"
+
+# Optional helper: failed startup must restore the previous profile.
+sh "$SHIM" stop
+mkdir -p "$ROOT/opt/etc/init.d"
+helper="$ROOT/opt/etc/init.d/S50nuxk-vless-masque"
+printf '#!/bin/sh\nexit 1\n' >"$helper"
+chmod 700 "$helper"
+masque_conf() { echo "masque 1"; conf 203.0.113.88; }
+check "helper failure" "$(masque_conf | sh "$SHIM" set-config 2>&1 | grep -c 'вернул прежний')" "1"
+check "rollback running" "$(kv service.running)" "1"
+printf '#!/bin/sh\n[ "$1" = start ]\n' >"$helper"
+check "start with helper" "$(masque_conf | sh "$SHIM" set-config)" "applied"
 
 # the very first config that won't start leaves nothing behind
 sh "$SHIM" stop

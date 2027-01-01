@@ -11,7 +11,9 @@
 #                     the old version back by itself if the new one won't start
 #   nuxk rollback     the version before the last update, back
 #   nuxk warp         add WARP (usque)       nuxk vless   add VLESS (xray)
-#   nuxk scout        add WARPSCOUT on KeeneticOS 5.2+ (ARM64 and x86-64)
+#   nuxk vless-masque  install the dedicated VLESS proxy (existing WARP session)
+#   nuxk vless-direct  return to direct VLESS on the next profile import
+#   nuxk scout        add WARPSCOUT on KeeneticOS 5.2+ (MIPSel, ARM64 and x86-64)
 #   nuxk dns          add SmartDNS (beta): the panel's «DNS» can use it instead
 #                     of nuxk's own DNS; nuxk nfqws2 — add nfqws2-keenetic
 #   nuxk uninstall    remove nuxk; the router's own settings stay
@@ -84,6 +86,7 @@ P_SCOUT=/opt/libexec/nuxk/warpscout
 SCOUT_KOS_REQUIRED="WARPSCOUT требует KeeneticOS 5.2.0 или новее"
 P_XRAY=/opt/sbin/xray
 P_XRAY_INIT=/opt/etc/init.d/S52xray-nuxk
+P_MASQUE=/opt/etc/init.d/S50nuxk-vless-masque
 P_SMARTDNS=/opt/sbin/smartdns
 P_SMARTDNS_INIT=/opt/etc/init.d/S53smartdns-nuxk
 P_SMARTDNS_DIR=/opt/etc/smartdns-nuxk
@@ -1085,7 +1088,7 @@ mode_add() { # add nfqws2|warp|vless|dns
 }
 
 scout_platform() {
-    case "$ARCH" in aarch64 | x86_64) return 0 ;; esac
+    case "$ARCH" in mipsel | aarch64 | x86_64) return 0 ;; esac
     return 1
 }
 
@@ -1202,6 +1205,40 @@ add_scout() {
     fi
 }
 
+masque_managed() {
+    [ ! -L "$R$P_MASQUE" ] && [ -f "$R$P_MASQUE" ] &&
+        grep -qx '# GP Horizon managed VLESS MASQUE v1' "$R$P_MASQUE"
+}
+
+mode_masque() {
+    [ -x "$R$P_XRAY_INIT" ] && [ -x "$R$P_XRAY" ] || die "Сначала установите VLESS командой nuxk vless"
+    [ -x "$R/opt/usr/bin/usque" ] && [ -s "$R/opt/etc/usque/session.conf" ] ||
+        die "Сначала установите WARP командой nuxk warp и зарегистрируйте USQUE"
+    svc=$R$P_MASQUE
+    if [ -e "$svc" ] || [ -L "$svc" ]; then
+        masque_managed || die "Уже есть отдельная служба MASQUE. Она сохранена без изменений"
+    fi
+    fetch S50nuxk-vless-masque
+    src="$TMP/S50nuxk-vless-masque"
+    chmod 700 "$src" || die "Не удалось подготовить службу MASQUE"
+    was_running=""
+    if [ -x "$svc" ] && "$svc" status >/dev/null 2>&1; then was_running=1; fi
+    "$src" start || die "Проверка локального SOCKS не прошла"
+    if ! curl -4 -fsS --noproxy '' --proxy socks5://127.0.0.1:39191 --max-time 12 https://1.1.1.1/cdn-cgi/trace |
+        grep -Eq '^warp=(on|plus)$'; then
+        [ -n "$was_running" ] || "$src" stop
+        die "WARP не подтверждён через MASQUE UDP 1701. Профиль VLESS не менялся"
+    fi
+    staged=$(mktemp "$svc.new.XXXXXX") || { [ -n "$was_running" ] || "$src" stop; die "Не создать файл службы"; }
+    if ! cp "$src" "$staged" || ! chmod 700 "$staged" || ! mv -f "$staged" "$svc"; then
+        rm -f "$staged"
+        [ -n "$was_running" ] || "$src" stop
+        die "Не удалось установить службу MASQUE"
+    fi
+    if [ -d "$R/opt/etc/init.d/.nuxk-vless-direct" ]; then rmdir "$R/opt/etc/init.d/.nuxk-vless-direct" || die "Не удалось включить MASQUE"; fi
+    ok "MASQUE UDP 1701 проверен. Повторно примените ссылку или подписку VLESS в Horizon"
+}
+
 mode_scout() {
     confirm "Установить WARPSCOUT из Horizon $VERSION?" || die "отменено"
     report running "Проверяю пакет WARPSCOUT"
@@ -1309,6 +1346,11 @@ mode_uninstall() {
         tun=$(conf_get PLANE_IFACE_VLESS)
         if ask "Удалить и xray${tun:+ с интерфейсом $tun} (конфигурация роутера сохранится)?" n; then
             "$R$P_XRAY_INIT" stop >/dev/null 2>&1
+            if masque_managed; then
+                "$R$P_MASQUE" stop || die "Не удалось остановить MASQUE"
+                rm -f "$R$P_MASQUE"
+                rmdir "$R/opt/etc/init.d/.nuxk-vless-direct" 2>/dev/null || :
+            fi
             rm -rf "$R$P_XRAY" "$R$P_XRAY_INIT" "$R/opt/etc/xray" "$R/opt/var/log/xray.log"
             if [ -n "$tun" ] && have ndmc && nd -c "show interface $tun" 2>/dev/null | grep -q "description: *$XRAY_MARK"; then
                 nd -c "no interface $tun" >/dev/null 2>&1 && nd -c "system configuration save" >/dev/null 2>&1 && ok "интерфейс $tun убран"
@@ -1350,12 +1392,12 @@ for a in "$@"; do
     --yes | -y) YES=1 ;;
     --with-warp) WITH_WARP=1 ;;
     --with-vless) WITH_VLESS=1 ;;
-    install | update | rollback | nfqws2 | warp | scout | vless | dns | status | uninstall) MODE=$a ;;
+    install | update | rollback | nfqws2 | warp | scout | vless | vless-masque | vless-direct | dns | status | uninstall) MODE=$a ;;
     -h | --help)
         sed -n '2,28p' "$0" 2>/dev/null | sed 's/^# \{0,1\}//'
         exit 0
         ;;
-    *) die "не понимаю «$a»: nuxk [install|update|rollback|nfqws2|warp|scout|vless|dns|status|uninstall] [--yes]" ;;
+    *) die "не понимаю «$a»: nuxk [install|update|rollback|nfqws2|warp|scout|vless|vless-masque|vless-direct|dns|status|uninstall] [--yes]" ;;
     esac
 done
 # the downloaded script installs; the installed command shows the state
@@ -1376,6 +1418,12 @@ CORE_STOP_WAIT=60
 
 # without the network: what's on the router
 case "$MODE" in
+vless-direct)
+    masque_managed || die "Штатная служба MASQUE не установлена"
+    mkdir -p "$R/opt/etc/init.d/.nuxk-vless-direct" || die "Не удалось выбрать прямое подключение"
+    ok "Повторно примените профиль VLESS в панели для прямого подключения"
+    exit 0
+    ;;
 status)
     mode_status
     exit 0
@@ -1395,7 +1443,11 @@ if [ "$MODE" = update ] && [ -z "${NUXK_SELF_UPDATED:-}" ]; then
     self_update
 fi
 
-if [ "$MODE" = scout ]; then
+if [ "$MODE" = vless-masque ]; then
+    survey
+    case "$CORE_VER" in '' | *[!0-9A-Za-z._-]*) die "Не удалось определить версию установленного Horizon" ;; esac
+    VERSION=$CORE_VER
+elif [ "$MODE" = scout ]; then
     survey
     scout_firmware_ok || die "$SCOUT_KOS_REQUIRED"
     case "$CORE_VER" in '' | *[!0-9A-Za-z._-]*) die "Не удалось определить версию установленного Horizon" ;; esac
@@ -1421,4 +1473,5 @@ install) mode_install ;;
 update) mode_update ;;
 nfqws2 | warp | vless | dns) mode_add "$MODE" ;;
 scout) mode_scout ;;
+vless-masque) mode_masque ;;
 esac

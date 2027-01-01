@@ -607,8 +607,8 @@ func presence(id string, snap core.Snapshot, d *dns.Service, pm *plane.Manager, 
 		if warpscout.Available(cfg.WarpScoutCommand, filepath.Join(cfg.StateDir, "warpscout")) {
 			return update.Presence{Installed: true}
 		}
-		if runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64" {
-			return update.Presence{Cannot: "Подписанная поставка WARPSCOUT доступна для ARM64 и x86-64"}
+		if runtime.GOARCH != "arm64" && runtime.GOARCH != "amd64" && runtime.GOARCH != "mipsle" {
+			return update.Presence{Cannot: "Подписанная поставка WARPSCOUT доступна для MIPSel, ARM64 и x86-64"}
 		}
 		_, err := os.Lstat(cfg.WarpScoutCommand)
 		if cfg.WarpScoutCommand != "/opt/libexec/nuxk/warpscout" || !os.IsNotExist(err) {

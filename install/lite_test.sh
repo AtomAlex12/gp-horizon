@@ -71,6 +71,7 @@ status) [ -f "$M" ] && echo "nuxk-core is running" || echo "nuxk-core is stopped
 esac
 EOF
     cp "$TOP/engines/nuxk-nfqws2/S51nfqws2-nuxk" "$TOP/engines/nuxk-xray/S52xray-nuxk" "$REL/"
+    cp "$TOP/engines/nuxk-xray/S50nuxk-vless-masque" "$REL/"
     echo "# release $v" >>"$REL/S52xray-nuxk" # which release's adapter is on the router
     cp "$TOP/engines/nuxk-smartdns/S53smartdns-nuxk" "$REL/"
     echo "# release $v" >>"$REL/S53smartdns-nuxk"
@@ -80,6 +81,7 @@ EOF
         unusable) printf '#!/bin/sh\nexit 1\n' >"$REL/warpscout-x86_64" ;;
         *) printf '#!/bin/sh\n[ "$1" = version ] || exit 1\necho %s\n' "$3" >"$REL/warpscout-x86_64" ;;
     esac
+    if [ "${4:-}" = mipsel ]; then cp "$REL/warpscout-x86_64" "$REL/warpscout-mipsel"; fi
     cp "$REL/nuxk-core-x86_64" "$REL/nuxk-core-mipsel"
     sed "s/^VERSION=\"@VERSION@\"/VERSION=\"$v\"/" "$LITE" >"$REL/nuxk-lite.sh"
     mkdir -p "$ROOT/web/assets" && echo "<!doctype html><title>nuxk $v</title>" >"$ROOT/web/index.html" && echo 1 >"$ROOT/web/assets/app.js"
@@ -202,6 +204,7 @@ printf 'multiport\n' >"$NUXK_ROOT/proc/net/ip_tables_matches"
 cat >"$BIN/curl" <<EOF
 #!/bin/sh
 case "\$*" in
+*socks5://127.0.0.1:39191*) echo "warp=\${TEST_MASQUE:-on}"; exit 0 ;;
 */api/v1/healthz*)
     grep -q BROKEN "$NUXK_ROOT/opt/usr/bin/nuxk-core" 2>/dev/null && exit 7
     if [ -n "\${TEST_HEALTH_DELAY:-}" ]; then
@@ -459,6 +462,37 @@ check "vless: router config saved" "$(has "$ROOT/ndm.saved" saved)" "1"
 check "vless: wired" "$(has "$C" 'ENGINE_XRAY="/opt/etc/init.d/S52xray-nuxk"')/$(has "$C" 'PLANE_IFACE_VLESS="OpkgTun2"')" "1/1"
 check "token kept" "$(has "$C" "API_TOKEN=\"$TOKEN\"")" "1"
 
+# Dedicated MASQUE service: root-only staged installation, no WAN or credentials.
+proxy=$(f /opt/etc/init.d/S50nuxk-vless-masque)
+if $SH "$(f /opt/bin/nuxk)" vless-masque --yes >"$ROOT/out" 2>&1; then echo "FAIL missing USQUE"; exit 1; fi
+mkdir -p "$(f /opt/etc/usque)" "$(f /opt/usr/bin)"
+printf 'fixture\n' >"$(f /opt/etc/usque/session.conf)"
+cat >"$(f /opt/usr/bin/usque)" <<EOF
+#!$PY
+import socket, time
+server = socket.socket()
+server.bind(("127.0.0.1",39191))
+server.listen(1)
+time.sleep(60)
+EOF
+chmod +x "$(f /opt/usr/bin/usque)"
+echo "custom" >"$proxy"
+if $SH "$(f /opt/bin/nuxk)" vless-masque --yes >"$ROOT/out" 2>&1; then echo "FAIL custom helper"; exit 1; fi
+check "custom MASQUE preserved" "$(cat "$proxy")" custom
+rm "$proxy"
+if TEST_MASQUE=off $SH "$(f /opt/bin/nuxk)" vless-masque --yes >"$ROOT/out" 2>&1; then echo "FAIL direct trace"; exit 1; fi
+[ ! -e "$proxy" ] && [ ! -e "$(f /opt/var/run/nuxk-vless-masque.pid)" ] || exit 1
+$SH "$(f /opt/bin/nuxk)" vless-masque --yes >"$ROOT/out" 2>&1 || { cat "$ROOT/out"; exit 1; }
+"$proxy" status || exit 1
+pp=$(cat "$(f /opt/var/run/nuxk-vless-masque.pid)")
+"$proxy" start || exit 1
+check "dedicated MASQUE starts once" "$(cat "$(f /opt/var/run/nuxk-vless-masque.pid)")" "$pp"
+$SH "$(f /opt/bin/nuxk)" vless-direct --yes >/dev/null || exit 1
+[ -d "${proxy%/*}/.nuxk-vless-direct" ] || exit 1
+"$proxy" stop || exit 1
+rmdir "${proxy%/*}/.nuxk-vless-direct"
+rm "$proxy" "$(f /opt/usr/bin/usque)" "$(f /opt/etc/usque/session.conf)"
+
 # 5. an archive that isn't XTLS's
 XRAY_TEST_SUM=0000 $SH "$(f /opt/bin/nuxk)" vless --yes >"$ROOT/out" 2>&1 || true
 check "vless: another archive refused" "$(has "$ROOT/out" 'хеш архива xray не совпал')" "1"
@@ -655,6 +689,10 @@ TEST_OPKG_ARCH=mipselsf-k3.4 nuxk update --yes || { cat "$ROOT/out"; exit 1; }
 check "mipsel: core updates without a WARPSCOUT asset" "$(agent)/$(scout_version)" "0.3.5/absent"
 TEST_OPKG_ARCH=mipselsf-k3.4 lite scout --yes && check "mipsel: named Scout install fails" "exit 0" "exit 1"
 check "mipsel: named Scout install describes the alternative" "$(has "$ROOT/out" 'Импортируйте готовый профиль в KeeneticOS')" "1"
+
+release 0.3.5 '' 0.19.0 mipsel
+TEST_OPKG_ARCH=mipselsf-k3.4 lite scout --yes || { cat "$ROOT/out"; exit 1; }
+check "mipsel: signed Scout installed" "$(scout_version)" "0.19.0"
 
 # 18. An unavailable or incompatible optional Scout leaves core update usable.
 release 0.3.6 '' 0.16.0

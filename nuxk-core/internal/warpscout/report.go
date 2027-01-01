@@ -32,12 +32,23 @@ var (
 )
 
 type reportColumns struct {
-	tunPing, speed bool
+	tunPing, speed, modern bool
 }
 
 func reportHeader(line string, nodePicks bool) (reportColumns, bool) {
 	normalized := strings.Join(strings.Fields(line), " ")
 	for _, col := range []reportColumns{{}, {tunPing: true}, {speed: true}, {tunPing: true, speed: true}} {
+		modern := "ENDPOINT NODE SEEN AS ENDPOINT PING"
+		if col.tunPing {
+			modern += " TUNNEL PING LOSS"
+		}
+		if col.speed {
+			modern += " Mbps"
+		}
+		if normalized == modern+" LOCATION" {
+			col.modern = true
+			return col, true
+		}
 		header := "ENDPOINT ENDPOINT PING"
 		if col.tunPing {
 			header += " TUN PING LOSS"
@@ -58,7 +69,7 @@ func reportHeader(line string, nodePicks bool) (reportColumns, bool) {
 	return reportColumns{}, false
 }
 
-// parseReport reads the plain -o artifact from WARPSCOUT 0.16.1.
+// parseReport reads the plain -o artifact from both legacy and 0.19+ WARPSCOUT.
 // The summary counts and section headers establish which rows are selectable.
 func parseReport(data []byte, sweepPorts bool) ([]Result, error) {
 	if len(data) == 0 || data[len(data)-1] != '\n' {
@@ -175,7 +186,7 @@ func parseRow(row string, columns reportColumns, section string) (Result, bool) 
 		return s
 	}
 	result := Result{OK: section != "torn"}
-	if section == "picks" {
+	if !columns.modern && section == "picks" {
 		result.Node = next()
 	}
 	endpoint, ok := parseEndpoint(next())
@@ -183,6 +194,10 @@ func parseRow(row string, columns reportColumns, section string) (Result, bool) 
 		return Result{}, false
 	}
 	result.Endpoint = endpoint.String()
+	if columns.modern {
+		result.Node = next()
+		result.SeenAs = next()
+	}
 	if result.EndpointPingMS, ok = parseMetric(next(), "?", "ms", math.MaxFloat64); !ok {
 		return Result{}, false
 	}
@@ -197,7 +212,7 @@ func parseRow(row string, columns reportColumns, section string) (Result, bool) 
 	if columns.speed {
 		speed := next()
 		if speed != "-" {
-			if next() != "Mbps" {
+			if !columns.modern && next() != "Mbps" {
 				return Result{}, false
 			}
 			if result.SpeedMbps, ok = parseMetric(speed, "", "", math.MaxFloat64); !ok {
@@ -205,9 +220,11 @@ func parseRow(row string, columns reportColumns, section string) (Result, bool) 
 			}
 		}
 	}
-	result.SeenAs = next()
-	if section != "picks" {
-		result.Node = next()
+	if !columns.modern {
+		result.SeenAs = next()
+		if section != "picks" {
+			result.Node = next()
+		}
 	}
 	if !validReportCode(result.SeenAs, 2) || !validReportCode(result.Node, 3) {
 		return Result{}, false

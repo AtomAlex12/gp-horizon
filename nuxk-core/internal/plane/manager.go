@@ -347,26 +347,45 @@ func (m *Manager) covered(d Desired, domain string, includeChildren bool) string
 // ModeOf is the mode of nuxk's list that carries domain, "" when none does. A
 // tunnel wins over DPI: a domain routed into a tunnel no longer meets nfqws2.
 func (m *Manager) ModeOf(domain string) Mode {
-	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	return m.ModesOf([]string{domain})[domain]
+}
+
+// ModesOf reads a single snapshot and indexes each list once per batch.
+func (m *Manager) ModesOf(domains []string) map[string]Mode {
+	modes := make(map[string]Mode, len(domains))
 	d, err := m.Desired()
 	if err != nil {
-		return ""
+		return modes
 	}
-	var mode Mode
 	for _, l := range d.Lists {
-		if listCovers(l.Domains, domain) && (mode == "" || mode == ModeDesync) {
-			mode = l.Mode
+		set := domainSet(l.Domains)
+		for _, raw := range domains {
+			if mode := modes[raw]; mode != "" && mode != ModeDesync {
+				continue
+			}
+			domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+			if coversDomain(set, domain) {
+				modes[raw] = l.Mode
+			}
 		}
 	}
-	return mode
+	return modes
 }
 
 // listCovers: some entry equals domain or is a parent of it.
 func listCovers(entries []string, domain string) bool {
+	return coversDomain(domainSet(entries), domain)
+}
+
+func domainSet(entries []string) map[string]bool {
 	set := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		set[strings.TrimPrefix(strings.ToLower(e), "*.")] = true
 	}
+	return set
+}
+
+func coversDomain(set map[string]bool, domain string) bool {
 	for h := domain; ; {
 		if set[h] {
 			return true

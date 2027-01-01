@@ -355,6 +355,22 @@ func publicScanProgress(t *testing.T, job Job) []scanProgressOnWire {
 	return status.Progress
 }
 
+func TestReport019(t *testing.T) {
+	const header = "ENDPOINT NODE SEEN AS ENDPOINT PING TUNNEL PING LOSS Mbps LOCATION\n"
+	const row = "198.51.100.1:2408 HEL FI 18ms 21ms 0% 125 Vantaa, FI\n"
+	const summary = "# WARP endpoints: 2 working / 70 probed\n"
+	const picks = "# Best endpoint per node (lowest in-tunnel loss, then in-tunnel ping)\n"
+	report := summary + header + row + "198.51.100.2:500 HEL FI ? ? - - Vantaa, FI\n" + picks + header
+	got, err := parseReport([]byte(report+row), false)
+	if err != nil || len(got) != 2 || got[0].Node != "HEL" || got[0].SeenAs != "FI" ||
+		got[0].SpeedMbps == nil || *got[0].SpeedMbps != 125 || got[1].SpeedMbps != nil {
+		t.Fatalf("unexpected report: %+v, %v", got, err)
+	}
+	if _, err := parseReport([]byte(report), false); !errors.Is(err, errMalformedReport) {
+		t.Fatal("accepted truncated node picks")
+	}
+}
+
 func fixtureService(t *testing.T) *Service {
 	t.Helper()
 	executable, err := os.Executable()

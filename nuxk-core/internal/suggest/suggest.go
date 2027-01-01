@@ -161,6 +161,7 @@ type Store interface {
 // Router is the plane as the service sees it. nil = plane off.
 type Router interface {
 	Covered(domain string) string
+	ModesOf(domains []string) map[string]plane.Mode
 	ModeOf(domain string) plane.Mode // the mode of nuxk's list that carries it; "" = none
 	AddAuto(mode plane.Mode, domain string) error
 	Status() plane.Status

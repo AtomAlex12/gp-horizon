@@ -10,6 +10,8 @@ package xray
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,14 +31,15 @@ type Adapter struct {
 	x runner
 	// Iface is the TUN device xray brings up: opkgtunN, which KeeneticOS
 	// shows as OpkgTunN — the interface the plane routes the VLESS list to.
-	Iface string
-	HTTP  *http.Client // fetches subscriptions
+	Iface         string
+	masqueService string
+	HTTP          *http.Client // fetches subscriptions
 }
 
 // New returns an xray adapter driving the given S52xray-nuxk script path;
 // iface is the TUN device name (opkgtun1).
 func New(script, iface string) *Adapter {
-	return &Adapter{x: engine.Exec{Script: script}, Iface: iface, HTTP: http.DefaultClient}
+	return &Adapter{x: engine.Exec{Script: script, Timeout: 65 * time.Second}, Iface: iface, masqueService: filepath.Join(filepath.Dir(script), "S50nuxk-vless-masque"), HTTP: http.DefaultClient}
 }
 
 func (a *Adapter) Kind() engine.Kind { return engine.KindXray }
@@ -140,11 +143,27 @@ func (a *Adapter) SetConfig(ctx context.Context, cfg map[string]string) (engine.
 	default:
 		return up, bad("нет ни ссылки vless://, ни подписки")
 	}
-	conf, err := Render(s)
+	service, statErr := os.Stat(a.masqueService)
+	if a.masqueService != "" && statErr != nil && !os.IsNotExist(statErr) {
+		return up, statErr
+	}
+	masque := statErr == nil && service.Mode().IsRegular() && service.Mode().Perm()&0111 != 0
+	if masque {
+		_, err := os.Stat(filepath.Join(filepath.Dir(a.masqueService), ".nuxk-vless-direct"))
+		if err != nil && !os.IsNotExist(err) {
+			return up, err
+		}
+		masque = os.IsNotExist(err)
+	}
+	conf, err := render(s, masque)
 	if err != nil {
 		return up, err
 	}
-	if _, err := a.x.ActionWithInput(ctx, "set-config", meta(s, endpointOf(ctx, s), a.Iface)+"---\n"+string(conf)+"\n"); err != nil {
+	header := meta(s, endpointOf(ctx, s), a.Iface)
+	if masque {
+		header += "masque 1\n"
+	}
+	if _, err := a.x.ActionWithInput(ctx, "set-config", header+"---\n"+string(conf)+"\n"); err != nil {
 		return up, err
 	}
 	up.FetchedAt = time.Now().Unix()

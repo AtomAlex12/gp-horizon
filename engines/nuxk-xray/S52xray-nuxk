@@ -115,10 +115,36 @@ ndm_up() {
 
 ndm_down() { ndm_ours && ndm "interface $(ndm_iface) down"; }
 
+# A recycled PID or another Xray instance must never be stopped by Horizon.
+owns_xray() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ -r "/proc/$1/cmdline" ] || return 1
+    if [ -z "$R" ]; then
+        case "$(readlink "/proc/$1/exe" 2>/dev/null)" in
+        "$XRAY_BIN"|"$XRAY_BIN (deleted)") ;;
+        *) return 1 ;;
+        esac
+    fi
+    actual=$(tr '\000' '\n' <"/proc/$1/cmdline" 2>/dev/null | tail -n 6)
+    [ "$actual" = "$(printf '%s\n' "$XRAY_BIN" run -config "$DIR/tun.json" -config "$CONF")" ]
+}
+
 is_running() {
-    [ -f "$PIDFILE" ] || return 1
-    pid=$(cat "$PIDFILE" 2>/dev/null)
-    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+    pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+    owns_xray "$pid"
+}
+
+recover_xray() {
+    is_running && return 0
+    found=""
+    for candidate in $(pidof xray 2>/dev/null); do
+        owns_xray "$candidate" || continue
+        [ -z "$found" ] || die "Найдено несколько процессов Xray с конфигурацией Horizon"
+        found=$candidate
+    done
+    if [ -n "$found" ]; then
+        echo "$found" >"$PIDFILE" || die "Не удалось восстановить PID Xray"
+    fi
 }
 
 rotate_log() {
@@ -130,10 +156,19 @@ rotate_log() {
 }
 
 start() {
-    is_running && return 0
+    recover_xray
+    if is_running; then
+        if [ "$(meta masque)" = 1 ]; then
+            "$R/opt/etc/init.d/S50nuxk-vless-masque" start || die "Не удалось восстановить MASQUE"
+        fi
+        return 0
+    fi
     [ -x "$XRAY_BIN" ] || die "xray не установлен: $XRAY_BIN"
     [ -f "$CONF" ] || die "нет конфига $CONF — задайте сервер VLESS в панели nuxk"
     mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$LOG")"
+    if [ "$(meta masque)" = 1 ]; then
+        "$R/opt/etc/init.d/S50nuxk-vless-masque" start || die "Не удалось запустить MASQUE для VLESS"
+    fi
     rotate_log
     # the version once per start, not a fork of xray on every info
     "$XRAY_BIN" version 2>/dev/null | sed -n '1s/^Xray \([^ ]*\).*/\1/p' >"$DIR/.version"
@@ -144,7 +179,10 @@ start() {
         trap '' HUP
         exec "$XRAY_BIN" run -config "$DIR/tun.json" -config "$CONF"
     ) >>"$LOG" 2>&1 </dev/null &
-    echo $! >"$PIDFILE"
+    child=$!
+    echo "$child" >"$PIDFILE" || { kill "$child"; die "Не удалось записать PID Xray"; }
+    # Allow exec to finish before validating the command line.
+    sleep 1
     # up = the TUN device exists; KeeneticOS picks OpkgTunN up with it
     i=0
     while [ "$i" -lt 10 ]; do
@@ -163,22 +201,28 @@ start() {
         rm -f "$PIDFILE"
         die "xray не запустился: $(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')"
     fi
+    stop
     die "xray запущен, но интерфейс $(iface) не появился за 10 с: $(tail -n 3 "$LOG" 2>/dev/null | tr '\n' ' ')"
 }
 
 stop() {
+    recover_xray
     if ! is_running; then
         rm -f "$PIDFILE"
         return 0
     fi
     ndm_down
-    kill "$pid" 2>/dev/null
+    owns_xray "$pid" && kill "$pid" 2>/dev/null
     i=0
     while [ "$i" -lt 10 ] && kill -0 "$pid" 2>/dev/null; do
         sleep 1
         i=$((i + 1))
     done
-    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null
+    if owns_xray "$pid"; then
+        kill -9 "$pid" 2>/dev/null
+        sleep 1
+        owns_xray "$pid" && die "Не подтверждена остановка Xray"
+    fi
     rm -f "$PIDFILE"
 }
 
@@ -247,6 +291,13 @@ probe() {
 }
 
 # set-config < "key value" lines, a line "---", then config.json
+stop_unused_masque() {
+    helper="$R/opt/etc/init.d/S50nuxk-vless-masque"
+    if [ -d "$R/opt/etc/init.d/.nuxk-vless-direct" ] && [ "$(meta masque)" != 1 ] && [ -x "$helper" ]; then
+        "$helper" stop || echo "Не удалось остановить отдельный MASQUE" >&2
+    fi
+}
+
 set_config() {
     [ -x "$XRAY_BIN" ] || die "xray не установлен: $XRAY_BIN"
     mkdir -p "$DIR"
@@ -284,9 +335,14 @@ set_config() {
     # nothing new): nothing to test, nothing to restart — only what info
     # reports may have moved (the server's name resolving elsewhere)
     # (compared in the shell: a config is a few KB, and cmp isn't everywhere)
+    recover_xray
     if is_running && [ -f "$CONF" ] && [ "$(cat "$STAGE/config.json")" = "$(cat "$CONF")" ]; then
+        if grep -qx 'masque 1' "$STAGE/meta"; then
+            "$R/opt/etc/init.d/S50nuxk-vless-masque" start || { rm -rf "$STAGE"; die "Не удалось восстановить MASQUE"; }
+        fi
         mv -f "$STAGE/meta" "$META"
         rm -rf "$STAGE"
+        stop_unused_masque
         echo "unchanged"
         return 0
     fi
@@ -310,6 +366,7 @@ set_config() {
     stop
     if (start) 2>"$DIR/.start.err"; then
         rm -f "$CONF.prev" "$META.prev" "$DIR/.start.err"
+        stop_unused_masque
         echo "applied"
         return 0
     fi
@@ -326,6 +383,16 @@ set_config() {
     die "xray не запустился с этим конфигом. $why"
 }
 
+# Serialize the entire replacement, including rollback. Read-only calls stay available.
+case "$1" in
+start|stop|restart|set-config)
+    mkdir -p "$R/tmp" "$(dirname "$PIDFILE")" || die "Нет каталога для PID Xray"
+    lock="$R/tmp/nuxk-xray.lock"
+    mkdir "$lock" 2>/dev/null || die "Уже выполняется операция Xray"
+    trap 'rmdir "$lock"' EXIT
+    trap 'exit 1' HUP TERM INT
+    ;;
+esac
 case "$1" in
 start) start ;;
 stop) stop ;;

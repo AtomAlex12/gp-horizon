@@ -36,6 +36,14 @@ func (f *fakeRouter) Covered(d string) string {
 	return ""
 }
 
+func (f *fakeRouter) ModesOf(domains []string) map[string]plane.Mode {
+	out := make(map[string]plane.Mode)
+	for _, domain := range domains {
+		out[domain] = f.ModeOf(domain)
+	}
+	return out
+}
+
 func (f *fakeRouter) ModeOf(d string) plane.Mode {
 	if m, ok := f.modes[d]; ok {
 		return m
